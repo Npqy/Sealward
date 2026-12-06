@@ -171,6 +171,7 @@ CLI 批量处理时，单个文件失败不会阻止后续文件继续处理；�
 
 ## 安全说明
 
+- 安全问题请通过 `SECURITY.md` 描述的私密渠道报告，不要在公开 Issue 中披露可直接利用的细节。
 - 密码丢失后**无法恢复**文件，请务必妥善保管密码。
 - 加密文件头会暴露原始文件名和大致文件大小；如需隐藏文件名，请先重命名文件或在加密后自行改名。
 - 查看 `.pmx` 信息时会转义文件名中的控制字符；解密恢复文件名时会把控制字符、双向文本控制符、Windows 非法字符和保留设备名替换或加前缀，并把恢复名限制在 240 个 UTF-8 字节以内，防止终端注入、跨平台失败和文件名欺骗。
@@ -215,6 +216,14 @@ python -m pip_audit --local --progress-spinner off
 # 解析并扫描 requirements.txt
 python -m pip_audit -r requirements.txt --progress-spinner off
 ```
+
+## 参与贡献
+
+开发环境、测试要求和提交方式见 `CONTRIBUTING.md`。安全漏洞请遵循 `SECURITY.md`，不要提交公开 Issue。
+
+## 开源协议
+
+本项目使用 [MIT License](LICENSE)。
 
 ## 退出码
 
