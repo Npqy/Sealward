@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""pmxcrypt 核心功能的自动化测试。"""
+"""Sealward 核心功能的自动化测试。"""
 
 from __future__ import annotations
 
@@ -15,13 +15,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import pmxcrypt
+import sealward
 
 PASSWORD = b"correct horse battery staple"
 WRONG_PASSWORD = b"this password is wrong"
 
 
-class PmxcryptTests(unittest.TestCase):
+class SealwardTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self._tmp.name)
@@ -37,39 +37,43 @@ class PmxcryptTests(unittest.TestCase):
     def _main(self, args: list[str], password: bytes = PASSWORD) -> int:
         with mock.patch.dict(
             os.environ,
-            {"PMXCRYPT_PASSWORD": password.decode("utf-8")},
+            {"SEALWARD_PASSWORD": password.decode("utf-8")},
         ):
-            return pmxcrypt.main(args)
+            return sealward.main(args)
 
     def _round_trip(self, data: bytes, tag: str = "source") -> bytes:
         source = self._write(f"{tag}.bin", data)
         encrypted = self.dir / f"{tag}.pmx"
         restored = self.dir / f"{tag}.restored"
-        pmxcrypt.encrypt_file(source, encrypted, PASSWORD)
-        pmxcrypt.decrypt_file(encrypted, restored, PASSWORD)
+        sealward.encrypt_file(source, encrypted, PASSWORD)
+        sealward.decrypt_file(encrypted, restored, PASSWORD)
         return restored.read_bytes()
 
+    def test_legacy_file_format_identifier_is_preserved(self) -> None:
+        self.assertEqual(sealward.MAGIC, b"PMXCRYPT")
+        self.assertEqual(sealward.SUFFIX, ".pmx")
+
     def test_round_trip_binary_file(self) -> None:
-        data = os.urandom(pmxcrypt.CHUNK_SIZE + 317)
+        data = os.urandom(sealward.CHUNK_SIZE + 317)
         self.assertEqual(self._round_trip(data), data)
 
     def test_empty_file(self) -> None:
         self.assertEqual(self._round_trip(b"", tag="empty"), b"")
 
     def test_chunk_boundary_sizes(self) -> None:
-        for size in (pmxcrypt.CHUNK_SIZE, 2 * pmxcrypt.CHUNK_SIZE):
+        for size in (sealward.CHUNK_SIZE, 2 * sealward.CHUNK_SIZE):
             with self.subTest(size=size):
                 data = os.urandom(size)
                 self.assertEqual(self._round_trip(data, tag=f"size-{size}"), data)
 
     def test_unicode_filename_is_restored(self) -> None:
         source = self._write("报告 2026.txt", "机密内容".encode("utf-8"))
-        encrypted = pmxcrypt.encrypt_file(
+        encrypted = sealward.encrypt_file(
             source, self.dir / "报告.pmx", PASSWORD
         )
         output_dir = self.dir / "恢复"
         output_dir.mkdir()
-        restored = pmxcrypt.decrypt_file(encrypted, output_dir, PASSWORD)
+        restored = sealward.decrypt_file(encrypted, output_dir, PASSWORD)
         self.assertEqual(restored.name, "报告 2026.txt")
         self.assertEqual(restored.read_bytes(), "机密内容".encode("utf-8"))
 
@@ -80,8 +84,8 @@ class PmxcryptTests(unittest.TestCase):
         os.close(fd)
         source = Path(os.fsdecode(raw_path))
 
-        with self.assertRaisesRegex(pmxcrypt.PmxError, "有效的 UTF-8"):
-            pmxcrypt.encrypt_file(source, None, PASSWORD)
+        with self.assertRaisesRegex(sealward.SealwardError, "有效的 UTF-8"):
+            sealward.encrypt_file(source, None, PASSWORD)
 
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
@@ -92,56 +96,56 @@ class PmxcryptTests(unittest.TestCase):
 
     def test_wrong_password_leaves_no_output(self) -> None:
         source = self._write("secret.txt", b"top secret")
-        encrypted = pmxcrypt.encrypt_file(
+        encrypted = sealward.encrypt_file(
             source, self.dir / "secret.pmx", PASSWORD
         )
         output = self.dir / "plain.txt"
 
-        with self.assertRaises(pmxcrypt.PmxError):
-            pmxcrypt.decrypt_file(encrypted, output, WRONG_PASSWORD)
+        with self.assertRaises(sealward.SealwardError):
+            sealward.decrypt_file(encrypted, output, WRONG_PASSWORD)
 
         self.assertFalse(output.exists())
         self.assertEqual(list(self.dir.glob(".*.tmp-*")), [])
 
     def test_tampering_is_rejected(self) -> None:
         source = self._write("data.bin", os.urandom(4096))
-        encrypted = pmxcrypt.encrypt_file(
+        encrypted = sealward.encrypt_file(
             source, self.dir / "data.pmx", PASSWORD
         )
         damaged = bytearray(encrypted.read_bytes())
         damaged[-1] ^= 1
         encrypted.write_bytes(damaged)
 
-        with self.assertRaises(pmxcrypt.PmxError):
-            pmxcrypt.decrypt_file(
+        with self.assertRaises(sealward.SealwardError):
+            sealward.decrypt_file(
                 encrypted, self.dir / "data.out", PASSWORD
             )
         self.assertFalse((self.dir / "data.out").exists())
 
     def test_appended_data_is_rejected(self) -> None:
         source = self._write("append.bin", b"original")
-        encrypted = pmxcrypt.encrypt_file(
+        encrypted = sealward.encrypt_file(
             source, self.dir / "append.pmx", PASSWORD
         )
         with encrypted.open("ab") as fp:
             fp.write(b"extra")
         output = self.dir / "append.out"
 
-        with self.assertRaises(pmxcrypt.PmxError):
-            pmxcrypt.decrypt_file(encrypted, output, PASSWORD)
+        with self.assertRaises(sealward.SealwardError):
+            sealward.decrypt_file(encrypted, output, PASSWORD)
 
         self.assertFalse(output.exists())
 
     def test_truncation_is_rejected(self) -> None:
         source = self._write("data.bin", os.urandom(4096))
-        encrypted = pmxcrypt.encrypt_file(
+        encrypted = sealward.encrypt_file(
             source, self.dir / "data.pmx", PASSWORD
         )
         data = encrypted.read_bytes()
         encrypted.write_bytes(data[:-10])
 
-        with self.assertRaises(pmxcrypt.PmxError):
-            pmxcrypt.decrypt_file(
+        with self.assertRaises(sealward.SealwardError):
+            sealward.decrypt_file(
                 encrypted, self.dir / "data.out", PASSWORD
             )
         self.assertFalse((self.dir / "data.out").exists())
@@ -149,102 +153,102 @@ class PmxcryptTests(unittest.TestCase):
     def test_truncation_at_chunk_boundary_keeps_existing_output(self) -> None:
         """截断点落在完整分块边界时，也不能替换已有目标文件。"""
         source = self._write(
-            "boundary.bin", os.urandom(2 * pmxcrypt.CHUNK_SIZE + 123)
+            "boundary.bin", os.urandom(2 * sealward.CHUNK_SIZE + 123)
         )
-        encrypted = pmxcrypt.encrypt_file(
+        encrypted = sealward.encrypt_file(
             source, self.dir / "boundary.pmx", PASSWORD
         )
 
-        header_size = pmxcrypt.HEADER_STRUCT.size + len(
+        header_size = sealward.HEADER_STRUCT.size + len(
             source.name.encode("utf-8")
         )
-        keep_size = header_size + pmxcrypt.CHUNK_SIZE + pmxcrypt.TAG_SIZE
+        keep_size = header_size + sealward.CHUNK_SIZE + sealward.TAG_SIZE
         encrypted.write_bytes(encrypted.read_bytes()[:keep_size])
 
         existing = self.dir / "existing.out"
         existing.write_bytes(b"keep me")
 
-        with self.assertRaises(pmxcrypt.PmxError):
-            pmxcrypt.decrypt_file(encrypted, existing, PASSWORD, force=True)
+        with self.assertRaises(sealward.SealwardError):
+            sealward.decrypt_file(encrypted, existing, PASSWORD, force=True)
 
         self.assertEqual(existing.read_bytes(), b"keep me")
         self.assertEqual(list(self.dir.glob(".*.tmp-*")), [])
 
         fresh = self.dir / "fresh.out"
-        with self.assertRaises(pmxcrypt.PmxError):
-            pmxcrypt.decrypt_file(encrypted, fresh, PASSWORD)
+        with self.assertRaises(sealward.SealwardError):
+            sealward.decrypt_file(encrypted, fresh, PASSWORD)
         self.assertFalse(fresh.exists())
 
     def test_header_only_file_is_rejected(self) -> None:
         source = self._write("header.txt", b"data")
-        encrypted = pmxcrypt.encrypt_file(
+        encrypted = sealward.encrypt_file(
             source, self.dir / "header.pmx", PASSWORD
         )
-        header_size = pmxcrypt.HEADER_STRUCT.size + len(
+        header_size = sealward.HEADER_STRUCT.size + len(
             source.name.encode("utf-8")
         )
         encrypted.write_bytes(encrypted.read_bytes()[:header_size])
 
         output = self.dir / "header.out"
-        with self.assertRaises(pmxcrypt.PmxError):
-            pmxcrypt.decrypt_file(encrypted, output, PASSWORD)
+        with self.assertRaises(sealward.SealwardError):
+            sealward.decrypt_file(encrypted, output, PASSWORD)
         self.assertFalse(output.exists())
         self.assertEqual(list(self.dir.glob(".*.tmp-*")), [])
 
     def test_invalid_header_is_rejected(self) -> None:
         bogus = self._write("bogus.pmx", b"not an encrypted file" * 10)
-        with self.assertRaises(pmxcrypt.PmxError):
-            pmxcrypt.decrypt_file(bogus, self.dir / "out.bin", PASSWORD)
+        with self.assertRaises(sealward.SealwardError):
+            sealward.decrypt_file(bogus, self.dir / "out.bin", PASSWORD)
 
     def test_unknown_header_flags_are_rejected(self) -> None:
         source = self._write("flags.txt", b"data")
-        encrypted = pmxcrypt.encrypt_file(
+        encrypted = sealward.encrypt_file(
             source, self.dir / "flags.pmx", PASSWORD
         )
         data = bytearray(encrypted.read_bytes())
         data[9] = 1  # flags 是固定头部中 version 后的一个字节
         encrypted.write_bytes(data)
 
-        with self.assertRaisesRegex(pmxcrypt.PmxError, "格式标志"):
-            pmxcrypt.decrypt_file(encrypted, self.dir / "flags.out", PASSWORD)
+        with self.assertRaisesRegex(sealward.SealwardError, "格式标志"):
+            sealward.decrypt_file(encrypted, self.dir / "flags.out", PASSWORD)
 
     def test_excessive_scrypt_work_factor_is_rejected(self) -> None:
-        header = pmxcrypt.HEADER_STRUCT.pack(
-            pmxcrypt.MAGIC,
-            pmxcrypt.VERSION,
+        header = sealward.HEADER_STRUCT.pack(
+            sealward.MAGIC,
+            sealward.VERSION,
             0,
-            pmxcrypt.CHUNK_SIZE,
-            pmxcrypt.SCRYPT_N,
-            pmxcrypt.SCRYPT_R,
+            sealward.CHUNK_SIZE,
+            sealward.SCRYPT_N,
+            sealward.SCRYPT_R,
             16,
-            b"s" * pmxcrypt.SALT_SIZE,
-            b"n" * pmxcrypt.NONCE_PREFIX_SIZE,
+            b"s" * sealward.SALT_SIZE,
+            b"n" * sealward.NONCE_PREFIX_SIZE,
             0,
         )
         malicious = self._write("expensive.pmx", header)
 
-        with self.assertRaisesRegex(pmxcrypt.PmxError, "参数异常"):
-            pmxcrypt.decrypt_file(
+        with self.assertRaisesRegex(sealward.SealwardError, "参数异常"):
+            sealward.decrypt_file(
                 malicious, self.dir / "expensive.out", PASSWORD
             )
 
     def test_excessive_scrypt_memory_is_rejected(self) -> None:
-        header = pmxcrypt.HEADER_STRUCT.pack(
-            pmxcrypt.MAGIC,
-            pmxcrypt.VERSION,
+        header = sealward.HEADER_STRUCT.pack(
+            sealward.MAGIC,
+            sealward.VERSION,
             0,
-            pmxcrypt.CHUNK_SIZE,
+            sealward.CHUNK_SIZE,
             1 << 20,
             1,
             1,
-            b"s" * pmxcrypt.SALT_SIZE,
-            b"n" * pmxcrypt.NONCE_PREFIX_SIZE,
+            b"s" * sealward.SALT_SIZE,
+            b"n" * sealward.NONCE_PREFIX_SIZE,
             0,
         )
         malicious = self._write("memory.pmx", header)
 
-        with self.assertRaisesRegex(pmxcrypt.PmxError, "参数异常"):
-            pmxcrypt.decrypt_file(
+        with self.assertRaisesRegex(sealward.SealwardError, "参数异常"):
+            sealward.decrypt_file(
                 malicious, self.dir / "memory.out", PASSWORD
             )
 
@@ -257,9 +261,9 @@ class PmxcryptTests(unittest.TestCase):
                 raise MemoryError("not enough memory")
 
         source = self._write("scrypt.txt", b"data")
-        with mock.patch.object(pmxcrypt, "Scrypt", RejectingScrypt):
-            with self.assertRaisesRegex(pmxcrypt.PmxError, "密钥派生参数"):
-                pmxcrypt.encrypt_file(
+        with mock.patch.object(sealward, "Scrypt", RejectingScrypt):
+            with self.assertRaisesRegex(sealward.SealwardError, "密钥派生参数"):
+                sealward.encrypt_file(
                     source, self.dir / "scrypt.pmx", PASSWORD
                 )
         self.assertFalse((self.dir / "scrypt.pmx").exists())
@@ -269,8 +273,8 @@ class PmxcryptTests(unittest.TestCase):
         output = self.dir / "source.pmx"
         output.write_bytes(b"keep me")
 
-        with self.assertRaises(pmxcrypt.PmxError):
-            pmxcrypt.encrypt_file(source, output, PASSWORD)
+        with self.assertRaises(sealward.SealwardError):
+            sealward.encrypt_file(source, output, PASSWORD)
 
         self.assertEqual(output.read_bytes(), b"keep me")
 
@@ -278,8 +282,8 @@ class PmxcryptTests(unittest.TestCase):
         output = self.dir / "race.out"
         output.write_bytes(b"created by another process")
 
-        with self.assertRaises(pmxcrypt.PmxError):
-            with pmxcrypt._atomic_writer(output, overwrite=False) as fp:
+        with self.assertRaises(sealward.SealwardError):
+            with sealward._atomic_writer(output, overwrite=False) as fp:
                 fp.write(b"replacement")
 
         self.assertEqual(output.read_bytes(), b"created by another process")
@@ -289,8 +293,8 @@ class PmxcryptTests(unittest.TestCase):
         output = self.dir / "fallback.out"
         link_error = OSError(errno.EOPNOTSUPP, "hard links unsupported")
 
-        with mock.patch.object(pmxcrypt.os, "link", side_effect=link_error):
-            with pmxcrypt._atomic_writer(output, overwrite=False) as fp:
+        with mock.patch.object(sealward.os, "link", side_effect=link_error):
+            with sealward._atomic_writer(output, overwrite=False) as fp:
                 fp.write(b"fallback data")
 
         self.assertEqual(output.read_bytes(), b"fallback data")
@@ -357,10 +361,10 @@ class PmxcryptTests(unittest.TestCase):
     def test_cli_continues_after_one_file_fails(self) -> None:
         first = self._write("first.txt", b"first")
         second = self._write("second.txt", b"second")
-        encrypted_first = pmxcrypt.encrypt_file(
+        encrypted_first = sealward.encrypt_file(
             first, self.dir / "first.pmx", PASSWORD
         )
-        encrypted_second = pmxcrypt.encrypt_file(
+        encrypted_second = sealward.encrypt_file(
             second, self.dir / "second.pmx", PASSWORD
         )
         damaged = bytearray(encrypted_first.read_bytes())
@@ -388,7 +392,7 @@ class PmxcryptTests(unittest.TestCase):
         source = root / "source.pmx"
         source.write_bytes(b"source")
 
-        files = pmxcrypt.collect_files(
+        files = sealward.collect_files(
             [str(root)],
             "decrypt",
             True,
@@ -399,7 +403,7 @@ class PmxcryptTests(unittest.TestCase):
         if os.name == "posix":
             alias = root / "alias.pmx"
             os.link(source, alias)
-            files = pmxcrypt.collect_files(
+            files = sealward.collect_files(
                 [str(root)],
                 "decrypt",
                 True,
@@ -411,7 +415,7 @@ class PmxcryptTests(unittest.TestCase):
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
             with self.assertRaises(SystemExit) as raised:
-                pmxcrypt.main(["encrypt"])
+                sealward.main(["encrypt"])
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("usage:", stderr.getvalue())
 
@@ -421,8 +425,8 @@ class PmxcryptTests(unittest.TestCase):
         output = self.dir / "hardlink.txt"
         os.link(source, output)
 
-        with self.assertRaisesRegex(pmxcrypt.PmxError, "链接或别名"):
-            pmxcrypt.encrypt_file(source, output, PASSWORD, force=True)
+        with self.assertRaisesRegex(sealward.SealwardError, "链接或别名"):
+            sealward.encrypt_file(source, output, PASSWORD, force=True)
 
         self.assertEqual(source.read_bytes(), b"must stay unchanged")
         self.assertEqual(output.read_bytes(), b"must stay unchanged")
@@ -431,18 +435,18 @@ class PmxcryptTests(unittest.TestCase):
         source = self._write("source.txt", b"data")
         output = self.dir / "source.pmx"
         output.write_bytes(b"old")
-        pmxcrypt.encrypt_file(source, output, PASSWORD, force=True)
+        sealward.encrypt_file(source, output, PASSWORD, force=True)
         self.assertEqual(
-            output.read_bytes()[: len(pmxcrypt.MAGIC)], pmxcrypt.MAGIC
+            output.read_bytes()[: len(sealward.MAGIC)], sealward.MAGIC
         )
 
     @unittest.skipUnless(os.name == "posix", "仅 POSIX 检查权限")
     def test_output_permissions_are_private(self) -> None:
         source = self._write("secret.txt", b"secret")
-        encrypted = pmxcrypt.encrypt_file(
+        encrypted = sealward.encrypt_file(
             source, self.dir / "secret.pmx", PASSWORD
         )
-        restored = pmxcrypt.decrypt_file(
+        restored = sealward.decrypt_file(
             encrypted, self.dir / "secret.out", PASSWORD
         )
         self.assertEqual(encrypted.stat().st_mode & 0o777, 0o600)
@@ -451,14 +455,14 @@ class PmxcryptTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "POSIX 文件名支持控制字符")
     def test_terminal_controls_are_escaped_and_not_restored(self) -> None:
         source = self._write("evil\n\x1b[31m.txt", b"data")
-        encrypted = pmxcrypt.encrypt_file(
+        encrypted = sealward.encrypt_file(
             source, self.dir / "evil.pmx", PASSWORD
         )
 
         captured = io.StringIO()
         with contextlib.redirect_stdout(captured):
             self.assertEqual(
-                pmxcrypt.cmd_info(argparse.Namespace(file=str(encrypted))),
+                sealward.cmd_info(argparse.Namespace(file=str(encrypted))),
                 0,
             )
         self.assertNotIn("\x1b", captured.getvalue())
@@ -467,7 +471,7 @@ class PmxcryptTests(unittest.TestCase):
 
         output_dir = self.dir / "restored"
         output_dir.mkdir()
-        restored = pmxcrypt.decrypt_file(encrypted, output_dir, PASSWORD)
+        restored = sealward.decrypt_file(encrypted, output_dir, PASSWORD)
         self.assertEqual(restored.name, "evil__[31m.txt")
         self.assertFalse(
             any(ord(char) < 0x20 for char in restored.name)
@@ -485,16 +489,25 @@ class PmxcryptTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            pmxcrypt.read_password(args, confirm=False),
+            sealward.read_password(args, confirm=False),
             PASSWORD,
         )
 
+    def test_legacy_password_environment_variable_is_supported(self) -> None:
+        args = argparse.Namespace(password_env=None, password_file=None)
+        with mock.patch.dict(os.environ, {"PMXCRYPT_PASSWORD": PASSWORD.decode()}):
+            os.environ.pop("SEALWARD_PASSWORD", None)
+            self.assertEqual(
+                sealward.read_password(args, confirm=False),
+                PASSWORD,
+            )
+
     def test_progress_callback(self) -> None:
-        data = os.urandom(pmxcrypt.CHUNK_SIZE + 10)
+        data = os.urandom(sealward.CHUNK_SIZE + 10)
         source = self._write("progress.bin", data)
         calls: list[tuple[int, int]] = []
 
-        pmxcrypt.encrypt_file(
+        sealward.encrypt_file(
             source,
             self.dir / "progress.pmx",
             PASSWORD,
@@ -507,12 +520,12 @@ class PmxcryptTests(unittest.TestCase):
 
     def test_decrypt_progress_reaches_ciphertext_total(self) -> None:
         source = self._write("decrypt-progress.txt", b"one small file")
-        encrypted = pmxcrypt.encrypt_file(
+        encrypted = sealward.encrypt_file(
             source, self.dir / "decrypt-progress.pmx", PASSWORD
         )
         calls: list[tuple[int, int]] = []
 
-        pmxcrypt.decrypt_file(
+        sealward.decrypt_file(
             encrypted,
             self.dir / "decrypt-progress.out",
             PASSWORD,
@@ -525,41 +538,41 @@ class PmxcryptTests(unittest.TestCase):
 
     def test_info_reports_ciphertext_size_without_header(self) -> None:
         source = self._write("info.txt", b"six byt")
-        encrypted = pmxcrypt.encrypt_file(
+        encrypted = sealward.encrypt_file(
             source, self.dir / "info.pmx", PASSWORD
         )
         with open(encrypted, "rb") as fp:
-            header = pmxcrypt._read_header(fp)
+            header = sealward._read_header(fp)
         expected = encrypted.stat().st_size - len(header.raw)
 
         captured = io.StringIO()
         with contextlib.redirect_stdout(captured):
             self.assertEqual(
-                pmxcrypt.cmd_info(argparse.Namespace(file=str(encrypted))),
+                sealward.cmd_info(argparse.Namespace(file=str(encrypted))),
                 0,
             )
 
         self.assertIn(
-            f"密文总大小：  {pmxcrypt.format_size(expected)}",
+            f"密文总大小：  {sealward.format_size(expected)}",
             captured.getvalue(),
         )
         self.assertIn(
-            f"文件总大小：  {pmxcrypt.format_size(encrypted.stat().st_size)}",
+            f"文件总大小：  {sealward.format_size(encrypted.stat().st_size)}",
             captured.getvalue(),
         )
 
     def test_restored_name_is_limited_and_portable(self) -> None:
         source = self.dir / "safe.pmx"
-        safe = pmxcrypt._safe_name("字" * 1000 + ".txt", source)
+        safe = sealward._safe_name("字" * 1000 + ".txt", source)
         self.assertLessEqual(
             len(safe.encode("utf-8")),
-            pmxcrypt.MAX_RESTORED_NAME_BYTES,
+            sealward.MAX_RESTORED_NAME_BYTES,
         )
         self.assertTrue(safe.endswith(".txt"))
         self.assertIn("~", safe)
-        self.assertEqual(pmxcrypt._safe_name("CON.txt", source), "_CON.txt")
+        self.assertEqual(sealward._safe_name("CON.txt", source), "_CON.txt")
         self.assertEqual(
-            pmxcrypt._safe_name('bad<>:"|?*.txt', source),
+            sealward._safe_name('bad<>:"|?*.txt', source),
             "bad_______.txt",
         )
 
@@ -568,8 +581,8 @@ class PmxcryptTests(unittest.TestCase):
         event = threading.Event()
         event.set()
 
-        with self.assertRaises(pmxcrypt.PmxError):
-            pmxcrypt.encrypt_file(
+        with self.assertRaises(sealward.SealwardError):
+            sealward.encrypt_file(
                 source,
                 self.dir / "cancel.pmx",
                 PASSWORD,
@@ -588,8 +601,8 @@ class PmxcryptTests(unittest.TestCase):
                 with source.open("ab") as fp:
                     fp.write(b"late data")
 
-        with self.assertRaisesRegex(pmxcrypt.PmxError, "源文件发生变化"):
-            pmxcrypt.encrypt_file(
+        with self.assertRaisesRegex(sealward.SealwardError, "源文件发生变化"):
+            sealward.encrypt_file(
                 source,
                 self.dir / "changing.pmx",
                 PASSWORD,
@@ -605,7 +618,7 @@ class PmxcryptTests(unittest.TestCase):
         self,
     ) -> None:
         source = self._write("changing-encrypted.txt", b"x" * 4096)
-        encrypted = pmxcrypt.encrypt_file(
+        encrypted = sealward.encrypt_file(
             source, self.dir / "changing-encrypted.pmx", PASSWORD
         )
         original = encrypted.stat()
@@ -620,8 +633,8 @@ class PmxcryptTests(unittest.TestCase):
                     ns=(original.st_atime_ns, original.st_mtime_ns + 1_000_000),
                 )
 
-        with self.assertRaisesRegex(pmxcrypt.PmxError, "源文件发生变化"):
-            pmxcrypt.decrypt_file(
+        with self.assertRaisesRegex(sealward.SealwardError, "源文件发生变化"):
+            sealward.decrypt_file(
                 encrypted,
                 self.dir / "changing-encrypted.out",
                 PASSWORD,
@@ -635,8 +648,8 @@ class PmxcryptTests(unittest.TestCase):
 
     def test_short_encryption_password_is_rejected(self) -> None:
         source = self._write("short.txt", b"data")
-        with self.assertRaises(pmxcrypt.PmxError):
-            pmxcrypt.encrypt_file(
+        with self.assertRaises(sealward.SealwardError):
+            sealward.encrypt_file(
                 source,
                 self.dir / "short.pmx",
                 b"short",

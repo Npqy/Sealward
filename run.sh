@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# 使用项目本地虚拟环境运行 pmxcrypt，参数原样传递。
+# 使用项目本地虚拟环境运行 Sealward，参数原样传递。
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PYTHON="${PMXCRYPT_PYTHON:-$DIR/.venv/bin/python}"
+PYTHON="${SEALWARD_PYTHON:-${PMXCRYPT_PYTHON:-$DIR/.venv/bin/python}}"
 
 if [[ ! -x "$PYTHON" ]]; then
     echo "未找到可执行的 Python：$PYTHON" >&2
@@ -14,4 +14,4 @@ if [[ ! -x "$PYTHON" ]]; then
     exit 1
 fi
 
-exec "$PYTHON" "$DIR/pmxcrypt.py" "$@"
+exec "$PYTHON" "$DIR/sealward.py" "$@"

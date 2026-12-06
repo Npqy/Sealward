@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 try:
     from PyQt5.QtWidgets import QApplication
 
-    from pmxcrypt_gui import MainWindow
+    from sealward_gui import MainWindow
 except ImportError:
     QApplication = None
     MainWindow = None

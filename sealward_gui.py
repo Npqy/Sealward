@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""pmxcrypt 的 PyQt5 图形界面。
+"""Sealward 的 PyQt5 图形界面。
 
 运行：
     ./run_gui.sh
 或：
     source .venv/bin/activate
-    python pmxcrypt_gui.py
+    python sealward_gui.py
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-import pmxcrypt
+import sealward
 
 
 # ---------------------------------------------------------------------------
@@ -105,7 +105,7 @@ class CryptWorker(QThread):
 
             try:
                 if self.mode == "encrypt":
-                    dst = pmxcrypt.encrypt_file(
+                    dst = sealward.encrypt_file(
                         src,
                         self.out_dir,
                         self.password,
@@ -116,7 +116,7 @@ class CryptWorker(QThread):
                         cancel=self._cancel,
                     )
                 else:
-                    dst = pmxcrypt.decrypt_file(
+                    dst = sealward.decrypt_file(
                         src,
                         self.out_dir,
                         self.password,
@@ -126,7 +126,7 @@ class CryptWorker(QThread):
                         on_status=self.statusMessage.emit,
                         cancel=self._cancel,
                     )
-            except pmxcrypt.PmxError as exc:
+            except sealward.SealwardError as exc:
                 if self._cancel.is_set():
                     cancelled = True
                     self.logMessage.emit(f"已取消：{src.name}", "muted")
@@ -144,7 +144,7 @@ class CryptWorker(QThread):
                 last_out = str(dst.parent)
                 elapsed = time.monotonic() - started
                 self.logMessage.emit(
-                    f"完成：{dst}（{pmxcrypt.format_size(size)}，{elapsed:.2f}s）",
+                    f"完成：{dst}（{sealward.format_size(size)}，{elapsed:.2f}s）",
                     "ok",
                 )
                 self.progressChanged.emit(index, count, src.name, 1, 1)
@@ -196,12 +196,12 @@ class ScanWorker(QThread):
                     for name in sorted(names):
                         item = Path(root) / name
                         if self.mode == "encrypt" and item.name.endswith(
-                            pmxcrypt.SUFFIX
+                            sealward.SUFFIX
                         ):
                             continue
                         if (
                             self.mode == "decrypt"
-                            and not item.name.endswith(pmxcrypt.SUFFIX)
+                            and not item.name.endswith(sealward.SUFFIX)
                         ):
                             continue
                         add_file(item)
@@ -269,9 +269,9 @@ class MainWindow(QMainWindow):
         self._scanning = False
         self._shortcuts: list[QShortcut] = []
         self._current_mode = "encrypt"
-        self._settings = QSettings("pmxcrypt", "gui")
+        self._settings = QSettings("Sealward", "gui")
 
-        self.setWindowTitle("pmxcrypt 文件加密工具")
+        self.setWindowTitle("Sealward 文件加密工具")
         self.setWindowIcon(_make_icon())
         self.resize(900, 810)
         self.setMinimumSize(760, 700)
@@ -302,7 +302,7 @@ class MainWindow(QMainWindow):
         header = QHBoxLayout()
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        title = QLabel("pmxcrypt")
+        title = QLabel("Sealward")
         title.setObjectName("title")
         subtitle = QLabel("scrypt 密钥派生 + AES-256-GCM 分块认证加密")
         subtitle.setObjectName("subtitle")
@@ -500,7 +500,7 @@ class MainWindow(QMainWindow):
         self.confirm_edit.setVisible(encrypt)
         self.start_btn.setText("开始加密" if encrypt else "开始解密")
         self.pw_edit.setPlaceholderText(
-            f"设置加密密码（至少 {pmxcrypt.MIN_PASSWORD_LENGTH} 个字符）"
+            f"设置加密密码（至少 {sealward.MIN_PASSWORD_LENGTH} 个字符）"
             if encrypt
             else "输入解密密码"
         )
@@ -517,7 +517,7 @@ class MainWindow(QMainWindow):
         for row in range(self.file_list.count() - 1, -1, -1):
             item = self.file_list.item(row)
             key = item.data(Qt.UserRole)
-            is_pmx = str(key).endswith(pmxcrypt.SUFFIX)
+            is_pmx = str(key).endswith(sealward.SUFFIX)
             matches = is_pmx if self._current_mode == "decrypt" else not is_pmx
             if not matches:
                 self.file_list.takeItem(row)
@@ -595,7 +595,7 @@ class MainWindow(QMainWindow):
             if key in existing:
                 continue
             existing.add(key)
-            shown = pmxcrypt.display_text(item)
+            shown = sealward.display_text(item)
             row = QListWidgetItem(shown)
             row.setData(Qt.UserRole, key)
             row.setData(Qt.UserRole + 1, size)
@@ -677,7 +677,7 @@ class MainWindow(QMainWindow):
                     pass
         if count:
             self.count_label.setText(
-                f"共 {count} 个文件，合计 {pmxcrypt.format_size(total)}"
+                f"共 {count} 个文件，合计 {sealward.format_size(total)}"
             )
         else:
             self.count_label.setText("共 0 个文件（支持拖拽文件或文件夹到上方）")
@@ -705,11 +705,11 @@ class MainWindow(QMainWindow):
             self.pw_edit.setFocus()
             return
         if (self._current_mode == "encrypt"
-                and len(password) < pmxcrypt.MIN_PASSWORD_LENGTH):
+                and len(password) < sealward.MIN_PASSWORD_LENGTH):
             QMessageBox.warning(
                 self,
                 "提示",
-                f"加密密码至少需要 {pmxcrypt.MIN_PASSWORD_LENGTH} 个字符。",
+                f"加密密码至少需要 {sealward.MIN_PASSWORD_LENGTH} 个字符。",
             )
             self.pw_edit.setFocus()
             return
@@ -828,7 +828,7 @@ class MainWindow(QMainWindow):
         pct = int(done * 100 / total) if total else 100
         self.progress.setValue(pct * 10)
         action = "加密" if self._current_mode == "encrypt" else "解密"
-        shown_name = pmxcrypt.display_text(name)
+        shown_name = sealward.display_text(name)
         self.status_label.setText(
             f"正在{action} {index}/{count}：{shown_name}（{pct}%）"
         )
@@ -864,7 +864,7 @@ class MainWindow(QMainWindow):
 
     def _append_log(self, text: str, kind: str = "info") -> None:
         color = self.LOG_COLORS.get(kind, self.LOG_COLORS["info"])
-        clean = pmxcrypt.display_text(text, keep_newlines=True)
+        clean = sealward.display_text(text, keep_newlines=True)
         safe = html.escape(clean).replace("\n", "<br>")
         self.log.append(
             f'<span style="color:{color};white-space:pre-wrap;">{safe}</span>'
@@ -1084,8 +1084,8 @@ def main() -> int:
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv)
-    app.setApplicationName("pmxcrypt")
-    app.setOrganizationName("pmxcrypt")
+    app.setApplicationName("Sealward")
+    app.setOrganizationName("Sealward")
 
     window = MainWindow()
     window.show()

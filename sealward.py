@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""pmxcrypt —— 基于 scrypt + AES-256-GCM 的文件加密工具。
+"""Sealward —— 基于 scrypt + AES-256-GCM 的文件加密工具。
 
 特性
 ----
@@ -12,10 +12,10 @@
 
 用法示例
 --------
-    python pmxcrypt.py encrypt 文档.pdf
-    python pmxcrypt.py decrypt 文档.pdf.pmx
-    python pmxcrypt.py encrypt -r ./资料 -o ./备份
-    python pmxcrypt.py info 文档.pdf.pmx
+    python sealward.py encrypt 文档.pdf
+    python sealward.py decrypt 文档.pdf.pmx
+    python sealward.py encrypt -r ./资料 -o ./备份
+    python sealward.py info 文档.pdf.pmx
 """
 
 from __future__ import annotations
@@ -53,6 +53,7 @@ StatusCallback = Callable[[str], None]
 # ---------------------------------------------------------------------------
 # 文件格式常量
 # ---------------------------------------------------------------------------
+# 保留旧魔数，确保项目改名后仍能读取已有 .pmx 文件。
 MAGIC = b"PMXCRYPT"
 VERSION = 1
 SUFFIX = ".pmx"
@@ -80,7 +81,7 @@ MAX_PASSWORD_FILE_LINE = 64 * 1024
 HEADER_STRUCT = struct.Struct(">8sBBIIII16s8sH")
 
 
-class PmxError(Exception):
+class SealwardError(Exception):
     """可以直接展示给用户的错误。"""
 
 
@@ -120,7 +121,7 @@ def _valid_params(chunk_size: int, n: int, r: int, p: int) -> bool:
 def _read_header(fp: BinaryIO) -> HeaderInfo:
     raw = fp.read(HEADER_STRUCT.size)
     if len(raw) != HEADER_STRUCT.size:
-        raise PmxError("文件太小，不是有效的 .pmx 加密文件")
+        raise SealwardError("文件太小，不是有效的 .pmx 加密文件")
 
     (
         magic,
@@ -136,24 +137,24 @@ def _read_header(fp: BinaryIO) -> HeaderInfo:
     ) = HEADER_STRUCT.unpack(raw)
 
     if magic != MAGIC:
-        raise PmxError("不是有效的 .pmx 加密文件（文件头不匹配）")
+        raise SealwardError("不是有效的 .pmx 加密文件（文件头不匹配）")
     if version != VERSION:
-        raise PmxError(f"不支持的文件格式版本：{version}")
+        raise SealwardError(f"不支持的文件格式版本：{version}")
     if flags != 0:
-        raise PmxError(f"不支持的文件格式标志：{flags}")
+        raise SealwardError(f"不支持的文件格式标志：{flags}")
     if not _valid_params(chunk_size, n, r, p):
-        raise PmxError("文件头参数异常，文件可能已损坏")
+        raise SealwardError("文件头参数异常，文件可能已损坏")
     if name_len > MAX_NAME:
-        raise PmxError("文件头中的文件名过长，文件可能已损坏")
+        raise SealwardError("文件头中的文件名过长，文件可能已损坏")
 
     name_bytes = fp.read(name_len)
     if len(name_bytes) != name_len:
-        raise PmxError("文件头不完整，文件可能被截断")
+        raise SealwardError("文件头不完整，文件可能被截断")
     raw += name_bytes
     try:
         name = name_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise PmxError("文件头中的文件名不是有效的 UTF-8") from exc
+        raise SealwardError("文件头中的文件名不是有效的 UTF-8") from exc
 
     return HeaderInfo(
         version=version,
@@ -173,9 +174,9 @@ def _build_header(name: str, salt: bytes, prefix: bytes) -> bytes:
     try:
         name_bytes = name.encode("utf-8")
     except UnicodeEncodeError as exc:
-        raise PmxError("文件名不是有效的 UTF-8，请重命名后再加密") from exc
+        raise SealwardError("文件名不是有效的 UTF-8，请重命名后再加密") from exc
     if len(name_bytes) > MAX_NAME:
-        raise PmxError("文件名太长，无法写入加密文件头")
+        raise SealwardError("文件名太长，无法写入加密文件头")
     return HEADER_STRUCT.pack(
         MAGIC,
         VERSION,
@@ -200,12 +201,12 @@ def _derive_key(password: bytes, salt: bytes, n: int = SCRYPT_N,
             salt=salt, length=KEY_SIZE, n=n, r=r, p=p
         ).derive(password)
     except (MemoryError, OverflowError, ValueError) as exc:
-        raise PmxError("密钥派生参数超出本机支持范围") from exc
+        raise SealwardError("密钥派生参数超出本机支持范围") from exc
 
 
 def _nonce(prefix: bytes, index: int) -> bytes:
     if index > 0xFFFFFFFF:
-        raise PmxError("文件过大，分块序号溢出")
+        raise SealwardError("文件过大，分块序号溢出")
     return prefix + struct.pack(">I", index)
 
 
@@ -361,18 +362,18 @@ def display_text(value: object, *, keep_newlines: bool = False) -> str:
 # ---------------------------------------------------------------------------
 def _check_output(dst: Path, src: Path, force: bool) -> None:
     if os.path.abspath(dst) == os.path.abspath(src):
-        raise PmxError("输出文件不能与输入文件相同")
+        raise SealwardError("输出文件不能与输入文件相同")
     if dst.exists():
         try:
             same_file = os.path.samefile(dst, src)
         except OSError:
             same_file = False
         if same_file:
-            raise PmxError("输出文件不能是输入文件的链接或别名")
+            raise SealwardError("输出文件不能是输入文件的链接或别名")
         if not dst.is_file():
-            raise PmxError(f"输出路径已存在且不是普通文件：{dst}")
+            raise SealwardError(f"输出路径已存在且不是普通文件：{dst}")
         if not force:
-            raise PmxError(
+            raise SealwardError(
                 f"输出文件已存在：{dst}（如需覆盖请使用 --force 或勾选覆盖选项）"
             )
 
@@ -393,21 +394,21 @@ def _install_temp(tmp: Path, dst: Path, overwrite: bool) -> None:
         try:
             os.rename(tmp, dst)
         except FileExistsError as exc:
-            raise PmxError(f"输出文件已存在：{dst}") from exc
+            raise SealwardError(f"输出文件已存在：{dst}") from exc
         _sync_directory(dst.parent)
         return
 
     try:
         os.link(tmp, dst)
     except FileExistsError as exc:
-        raise PmxError(f"输出文件已存在：{dst}") from exc
+        raise SealwardError(f"输出文件已存在：{dst}") from exc
     except OSError as exc:
         try:
             _copy_exclusive(tmp, dst)
         except FileExistsError as copy_exc:
-            raise PmxError(f"输出文件已存在：{dst}") from copy_exc
+            raise SealwardError(f"输出文件已存在：{dst}") from copy_exc
         except OSError as copy_exc:
-            raise PmxError(
+            raise SealwardError(
                 "无法安全地创建输出文件（原子硬链接和排他复制均失败）："
                 f"{exc}; {copy_exc}"
             ) from copy_exc
@@ -590,13 +591,13 @@ def _assert_source_unchanged(
 ) -> None:
     expected = _source_version(after)
     if _source_version(before) != expected:
-        raise PmxError(f"{action}期间源文件发生变化，为安全起见已保留源文件")
+        raise SealwardError(f"{action}期间源文件发生变化，为安全起见已保留源文件")
     try:
         current = src.stat()
     except OSError as exc:
-        raise PmxError(f"{action}期间检查源文件失败，已停止处理：{exc}") from exc
+        raise SealwardError(f"{action}期间检查源文件失败，已停止处理：{exc}") from exc
     if _source_version(current) != expected:
-        raise PmxError(f"{action}期间源文件路径被替换，为安全起见已保留源文件")
+        raise SealwardError(f"{action}期间源文件路径被替换，为安全起见已保留源文件")
 
 
 def _remove_source_after_processing(
@@ -609,7 +610,7 @@ def _remove_source_after_processing(
     try:
         src.unlink()
     except OSError as exc:
-        raise PmxError(f"{action}完成，但删除源文件失败：{exc}") from exc
+        raise SealwardError(f"{action}完成，但删除源文件失败：{exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -621,14 +622,14 @@ def encrypt_file(src: Path, out: Path | None, password: bytes, *,
                  on_status: StatusCallback | None = None,
                  cancel: threading.Event | None = None) -> Path:
     if not src.is_file():
-        raise PmxError(f"不是有效的文件：{src}")
+        raise SealwardError(f"不是有效的文件：{src}")
 
     password_length = len(password.decode("utf-8", errors="replace"))
     if password_length < MIN_PASSWORD_LENGTH:
-        raise PmxError(f"加密密码至少需要 {MIN_PASSWORD_LENGTH} 个字符")
+        raise SealwardError(f"加密密码至少需要 {MIN_PASSWORD_LENGTH} 个字符")
 
     if cancel is not None and cancel.is_set():
-        raise PmxError("操作已取消")
+        raise SealwardError("操作已取消")
 
     dst = _encrypt_dst(src, out)
     _check_output(dst, src, force)
@@ -642,7 +643,7 @@ def encrypt_file(src: Path, out: Path | None, password: bytes, *,
         on_status("正在派生密钥…")
     key = _derive_key(password, salt)
     if cancel is not None and cancel.is_set():
-        raise PmxError("操作已取消")
+        raise SealwardError("操作已取消")
     aesgcm = AESGCM(key)
 
     if on_status is not None:
@@ -660,7 +661,7 @@ def encrypt_file(src: Path, out: Path | None, password: bytes, *,
             current = fin.read(CHUNK_SIZE)
             while current:
                 if cancel is not None and cancel.is_set():
-                    raise PmxError("操作已取消")
+                    raise SealwardError("操作已取消")
                 following = fin.read(CHUNK_SIZE)
                 final = not following
                 ciphertext = aesgcm.encrypt(
@@ -696,10 +697,10 @@ def decrypt_file(src: Path, out: Path | None, password: bytes, *,
                  on_status: StatusCallback | None = None,
                  cancel: threading.Event | None = None) -> Path:
     if not src.is_file():
-        raise PmxError(f"不是有效的文件：{src}")
+        raise SealwardError(f"不是有效的文件：{src}")
 
     if cancel is not None and cancel.is_set():
-        raise PmxError("操作已取消")
+        raise SealwardError("操作已取消")
 
     source_before: os.stat_result | None = None
     source_after: os.stat_result | None = None
@@ -715,7 +716,7 @@ def decrypt_file(src: Path, out: Path | None, password: bytes, *,
             on_status("正在派生密钥…")
         key = _derive_key(password, header.salt, header.n, header.r, header.p)
         if cancel is not None and cancel.is_set():
-            raise PmxError("操作已取消")
+            raise SealwardError("操作已取消")
         aesgcm = AESGCM(key)
         header_digest = hashlib.sha256(header.raw).digest()
 
@@ -731,12 +732,12 @@ def decrypt_file(src: Path, out: Path | None, password: bytes, *,
             ) as bar:
                 while True:
                     if cancel is not None and cancel.is_set():
-                        raise PmxError("操作已取消")
+                        raise SealwardError("操作已取消")
                     buf = fin.read(header.chunk_size + TAG_SIZE)
                     if not buf:
                         break
                     if len(buf) < TAG_SIZE:
-                        raise PmxError("加密文件不完整或已损坏")
+                        raise SealwardError("加密文件不完整或已损坏")
 
                     plaintext = None
                     is_final = False
@@ -753,7 +754,7 @@ def decrypt_file(src: Path, out: Path | None, password: bytes, *,
                         break
 
                     if plaintext is None:
-                        raise PmxError("密码错误，或文件已损坏/被篡改")
+                        raise SealwardError("密码错误，或文件已损坏/被篡改")
 
                     fout.write(plaintext)
                     bar.update(len(buf))
@@ -761,16 +762,16 @@ def decrypt_file(src: Path, out: Path | None, password: bytes, *,
 
                     if is_final:
                         if fin.read(1):
-                            raise PmxError("最终分块之后仍有数据，文件可能被拼接")
+                            raise SealwardError("最终分块之后仍有数据，文件可能被拼接")
                         got_final = True
                         break
 
             # 必须在原子替换之前完成完整性检查：否则校验失败时
             # 目标文件已经被替换成不完整的明文。
             if index == 0:
-                raise PmxError("加密文件中没有任何数据，文件可能已损坏")
+                raise SealwardError("加密文件中没有任何数据，文件可能已损坏")
             if not got_final:
-                raise PmxError("加密文件不完整（缺少结束分块），可能被截断")
+                raise SealwardError("加密文件不完整（缺少结束分块），可能被截断")
             source_after = os.fstat(fin.fileno())
             if remove:
                 _assert_source_unchanged(
@@ -823,7 +824,7 @@ def collect_files(
         path = Path(raw).expanduser()
         if path.is_dir():
             if not recursive:
-                raise PmxError(f"{path} 是目录，处理目录请加 -r/--recursive")
+                raise SealwardError(f"{path} 是目录，处理目录请加 -r/--recursive")
             for root, dirs, names in os.walk(path, onerror=warn_walk):
                 dirs.sort()
                 dirs[:] = [
@@ -844,10 +845,10 @@ def collect_files(
         elif path.is_file():
             add(path)
         else:
-            raise PmxError(f"找不到文件或目录：{path}")
+            raise SealwardError(f"找不到文件或目录：{path}")
 
     if not files:
-        raise PmxError("没有找到需要处理的文件")
+        raise SealwardError("没有找到需要处理的文件")
     return files
 
 
@@ -869,7 +870,7 @@ def prepare_output(args: argparse.Namespace, files: list[Path]) -> Path | None:
     out = Path(args.output).expanduser()
     if _requested_output_is_directory(args):
         if out.exists() and not out.is_dir():
-            raise PmxError(f"此操作要求 -o 使用目录，但路径不是目录：{out}")
+            raise SealwardError(f"此操作要求 -o 使用目录，但路径不是目录：{out}")
         out.mkdir(parents=True, exist_ok=True)
         return out
     if out.exists() and out.is_dir():
@@ -929,7 +930,7 @@ def build_output_plan(
     roots = _input_directory_roots(args)
     use_directory = _requested_output_is_directory(args) or out.is_dir()
     if not use_directory and len(files) != 1:
-        raise PmxError(f"处理多个文件时，-o 必须是目录：{out}")
+        raise SealwardError(f"处理多个文件时，-o 必须是目录：{out}")
 
     plan: list[tuple[Path, Path | None]] = []
     destinations: dict[str, Path] = {}
@@ -943,7 +944,7 @@ def build_output_plan(
         destination_key = os.path.normcase(os.path.abspath(dst))
         previous = destinations.get(destination_key)
         if previous is not None:
-            raise PmxError(
+            raise SealwardError(
                 "多个源文件会写入同一输出路径，请调整输入或输出目录："
                 f"{display_text(previous)} 与 {display_text(src)}"
             )
@@ -956,7 +957,7 @@ def build_output_plan(
 def _require_password_length(value: str | bytes) -> None:
     text = value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value
     if len(text) < MIN_PASSWORD_LENGTH:
-        raise PmxError(f"加密密码至少需要 {MIN_PASSWORD_LENGTH} 个字符")
+        raise SealwardError(f"加密密码至少需要 {MIN_PASSWORD_LENGTH} 个字符")
 
 
 def _read_password_file(path_value: str) -> bytes:
@@ -964,7 +965,7 @@ def _read_password_file(path_value: str) -> bytes:
     try:
         info = path.stat()
         if not stat.S_ISREG(info.st_mode):
-            raise PmxError(f"密码文件不是普通文件：{path}")
+            raise SealwardError(f"密码文件不是普通文件：{path}")
         if os.name == "posix" and stat.S_IMODE(info.st_mode) & 0o077:
             print(
                 "警告：密码文件对其他用户可读，建议执行 "
@@ -974,10 +975,10 @@ def _read_password_file(path_value: str) -> bytes:
         with path.open("rb") as fp:
             line = fp.readline(MAX_PASSWORD_FILE_LINE + 1)
     except OSError as exc:
-        raise PmxError(f"读取密码文件失败：{exc}") from exc
+        raise SealwardError(f"读取密码文件失败：{exc}") from exc
 
     if len(line) > MAX_PASSWORD_FILE_LINE:
-        raise PmxError("密码文件的第一行过长")
+        raise SealwardError("密码文件的第一行过长")
     return line.rstrip(b"\r\n")
 
 
@@ -985,9 +986,9 @@ def read_password(args: argparse.Namespace, *, confirm: bool) -> bytes:
     if args.password_env:
         value = os.environ.get(args.password_env)
         if value is None:
-            raise PmxError(f"环境变量 {args.password_env} 未设置")
+            raise SealwardError(f"环境变量 {args.password_env} 未设置")
         if not value:
-            raise PmxError("密码不能为空")
+            raise SealwardError("密码不能为空")
         if confirm:
             _require_password_length(value)
         return value.encode("utf-8")
@@ -995,32 +996,34 @@ def read_password(args: argparse.Namespace, *, confirm: bool) -> bytes:
     if args.password_file:
         line = _read_password_file(args.password_file)
         if not line:
-            raise PmxError("密码文件内容为空")
+            raise SealwardError("密码文件内容为空")
         if confirm:
             _require_password_length(line)
         return line
 
-    env = os.environ.get("PMXCRYPT_PASSWORD")
+    env = os.environ.get("SEALWARD_PASSWORD")
+    if env is None:
+        env = os.environ.get("PMXCRYPT_PASSWORD")
     if env is not None:
         if not env:
-            raise PmxError("密码不能为空")
+            raise SealwardError("密码不能为空")
         if confirm:
             _require_password_length(env)
         return env.encode("utf-8")
 
     if not sys.stdin.isatty():
-        raise PmxError(
+        raise SealwardError(
             "当前不是交互式终端，请使用 --password-env 或 --password-file 提供密码"
         )
 
     first = getpass.getpass("请输入密码：")
     if not first:
-        raise PmxError("密码不能为空")
+        raise SealwardError("密码不能为空")
     if confirm:
         _require_password_length(first)
         second = getpass.getpass("请再次输入密码：")
         if first != second:
-            raise PmxError("两次输入的密码不一致")
+            raise SealwardError("两次输入的密码不一致")
     return first.encode("utf-8")
 
 
@@ -1117,7 +1120,7 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
 def cmd_info(args: argparse.Namespace) -> int:
     path = Path(args.file).expanduser()
     if not path.is_file():
-        raise PmxError(f"找不到文件：{path}")
+        raise SealwardError(f"找不到文件：{path}")
     with open(path, "rb") as fp:
         header = _read_header(fp)
         fp.seek(0, os.SEEK_END)
@@ -1138,17 +1141,17 @@ def cmd_info(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="pmxcrypt",
-        description="pmxcrypt —— 基于 scrypt + AES-256-GCM 的文件加密工具",
+        prog="sealward",
+        description="Sealward —— 基于 scrypt + AES-256-GCM 的文件加密工具",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "示例：\n"
-            "  pmxcrypt encrypt 文档.pdf\n"
-            "  pmxcrypt decrypt 文档.pdf.pmx\n"
-            "  pmxcrypt encrypt -r ./资料 -o ./备份\n"
-            "  pmxcrypt info 文档.pdf.pmx\n"
+            "  sealward encrypt 文档.pdf\n"
+            "  sealward decrypt 文档.pdf.pmx\n"
+            "  sealward encrypt -r ./资料 -o ./备份\n"
+            "  sealward info 文档.pdf.pmx\n"
             "\n"
-            "密码默认交互输入；也可使用环境变量 PMXCRYPT_PASSWORD，\n"
+            "密码默认交互输入；也可使用环境变量 SEALWARD_PASSWORD，\n"
             "或 --password-env / --password-file 指定来源。"
         ),
     )
@@ -1207,7 +1210,7 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_info(args)
         parser.error("未知命令")
         return 2
-    except PmxError as exc:
+    except SealwardError as exc:
         print(f"错误：{display_text(exc)}", file=sys.stderr)
         return 1
     except (MemoryError, UnicodeError) as exc:

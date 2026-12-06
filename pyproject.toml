@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "pmxcrypt"
+name = "sealward"
 version = "1.3.0"
 description = "scrypt + AES-256-GCM streaming file encryption tool"
 readme = "README.md"
@@ -38,11 +38,11 @@ dev = [
 ]
 
 [project.scripts]
-pmxcrypt = "pmxcrypt:main"
-pmxcrypt-gui = "pmxcrypt_gui:main"
+sealward = "sealward:main"
+sealward-gui = "sealward_gui:main"
 
 [tool.setuptools]
-py-modules = ["pmxcrypt", "pmxcrypt_gui"]
+py-modules = ["sealward", "sealward_gui"]
 
 [tool.ruff]
 target-version = "py310"

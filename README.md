@@ -1,6 +1,8 @@
-# pmxcrypt —— 文件加密程序
+# Sealward —— 文件加密程序
 
 一个用 Python 编写的文件加密工具：`scrypt` 派生密钥 + AES-256-GCM 分块认证加密，适合加密文档、照片、压缩包等任意文件。提供 PyQt5 图形界面和命令行两种用法。
+
+> 兼容性说明：为继续读取已有加密文件，Sealward 保留 `.pmx` 后缀、版本 1 文件头中的 `PMXCRYPT` 魔数以及旧 `PMXCRYPT_*` 环境变量。新配置应使用 `SEALWARD_*`。
 
 ## 特性
 
@@ -20,9 +22,9 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `pmxcrypt_gui.py` | PyQt5 图形界面 |
-| `pmxcrypt.py` | 核心加解密逻辑与命令行入口 |
-| `test_pmxcrypt.py` | 核心功能单元测试 |
+| `sealward_gui.py` | PyQt5 图形界面 |
+| `sealward.py` | 核心加解密逻辑与命令行入口 |
+| `test_sealward.py` | 核心功能单元测试 |
 | `test_gui.py` | GUI offscreen 冒烟测试 |
 | `run_gui.sh` | 启动图形界面（使用项目本地虚拟环境） |
 | `run.sh` | 命令行入口（使用项目本地虚拟环境） |
@@ -43,7 +45,7 @@ python -m pip install -r requirements.txt
 python -m pip install -r requirements-gui.txt
 ```
 
-`run.sh` 和 `run_gui.sh` 会直接使用 `.venv` 中的 Python，无需事先激活虚拟环境。若不想使用默认位置，可以通过 `PMXCRYPT_PYTHON` 指定解释器路径。
+`run.sh` 和 `run_gui.sh` 会直接使用 `.venv` 中的 Python，无需事先激活虚拟环境。若不想使用默认位置，可以通过 `SEALWARD_PYTHON` 指定解释器路径；旧 `PMXCRYPT_PYTHON` 仍作为兼容回退。
 
 ## 快速开始
 
@@ -59,8 +61,8 @@ python -m pip install -r requirements-gui.txt
 
 # 也可以手动激活虚拟环境
 source .venv/bin/activate
-python pmxcrypt_gui.py
-python pmxcrypt.py encrypt 文档.pdf
+python sealward_gui.py
+python sealward.py encrypt 文档.pdf
 ```
 
 加密后会生成 `文档.pdf.pmx`，原文件默认保留。解密时按文件头中记录的原始文件名恢复。
@@ -89,9 +91,9 @@ python pmxcrypt.py encrypt 文档.pdf
 ## 命令行用法
 
 ```text
-pmxcrypt encrypt FILE [FILE ...] [选项]
-pmxcrypt decrypt FILE [FILE ...] [选项]
-pmxcrypt info FILE
+sealward encrypt FILE [FILE ...] [选项]
+sealward decrypt FILE [FILE ...] [选项]
+sealward info FILE
 ```
 
 `encrypt/e`、`decrypt/d`、`info/i` 分别是命令别名。
@@ -133,7 +135,7 @@ pmxcrypt info FILE
 | `--password-file PATH` | 从文件第一行读取密码 |
 | `--version` | 显示版本 |
 
-密码优先级：`--password-env` → `--password-file` → 环境变量 `PMXCRYPT_PASSWORD` → 交互输入（加密时要求输入两次）。
+密码优先级：`--password-env` → `--password-file` → 环境变量 `SEALWARD_PASSWORD` → 旧 `PMXCRYPT_PASSWORD` → 交互输入（加密时要求输入两次）。
 
 `-o` 的语义：
 

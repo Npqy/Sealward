@@ -1,6 +1,6 @@
 # 参与贡献
 
-感谢参与 pmxcrypt。提交改动前请先创建 Issue，说明问题和预期行为；安全漏洞请遵循 `SECURITY.md`，不要创建公开 Issue。
+感谢参与 Sealward。提交改动前请先创建 Issue，说明问题和预期行为；安全漏洞请遵循 `SECURITY.md`，不要创建公开 Issue。
 
 ## 开发环境
 
