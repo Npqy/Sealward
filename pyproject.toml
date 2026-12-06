@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pmxcrypt"
+version = "1.3.0"
+description = "scrypt + AES-256-GCM streaming file encryption tool"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "cryptography>=42.0",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+gui = ["PyQt5>=5.15.11"]
+
+[project.scripts]
+pmxcrypt = "pmxcrypt:main"
+pmxcrypt-gui = "pmxcrypt_gui:main"
+
+[tool.setuptools]
+py-modules = ["pmxcrypt", "pmxcrypt_gui"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 88
+
+[tool.mypy]
+python_version = "3.10"
+check_untyped_defs = true

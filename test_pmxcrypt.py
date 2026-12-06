@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import io
 import os
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import pmxcrypt
 
@@ -31,6 +33,13 @@ class PmxcryptTests(unittest.TestCase):
         path = self.dir / name
         path.write_bytes(data)
         return path
+
+    def _main(self, args: list[str], password: bytes = PASSWORD) -> int:
+        with mock.patch.dict(
+            os.environ,
+            {"PMXCRYPT_PASSWORD": password.decode("utf-8")},
+        ):
+            return pmxcrypt.main(args)
 
     def _round_trip(self, data: bytes, tag: str = "source") -> bytes:
         source = self._write(f"{tag}.bin", data)
@@ -64,6 +73,23 @@ class PmxcryptTests(unittest.TestCase):
         self.assertEqual(restored.name, "报告 2026.txt")
         self.assertEqual(restored.read_bytes(), "机密内容".encode("utf-8"))
 
+    @unittest.skipUnless(os.name == "posix", "POSIX 文件名支持任意字节")
+    def test_non_utf8_filename_is_reported_without_traceback(self) -> None:
+        raw_path = os.fsencode(self.dir) + b"/bad-\xff.txt"
+        fd = os.open(raw_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        source = Path(os.fsdecode(raw_path))
+
+        with self.assertRaisesRegex(pmxcrypt.PmxError, "有效的 UTF-8"):
+            pmxcrypt.encrypt_file(source, None, PASSWORD)
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = self._main(["encrypt", str(source)])
+        self.assertEqual(result, 1)
+        self.assertIn("有效的 UTF-8", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
     def test_wrong_password_leaves_no_output(self) -> None:
         source = self._write("secret.txt", b"top secret")
         encrypted = pmxcrypt.encrypt_file(
@@ -91,6 +117,20 @@ class PmxcryptTests(unittest.TestCase):
                 encrypted, self.dir / "data.out", PASSWORD
             )
         self.assertFalse((self.dir / "data.out").exists())
+
+    def test_appended_data_is_rejected(self) -> None:
+        source = self._write("append.bin", b"original")
+        encrypted = pmxcrypt.encrypt_file(
+            source, self.dir / "append.pmx", PASSWORD
+        )
+        with encrypted.open("ab") as fp:
+            fp.write(b"extra")
+        output = self.dir / "append.out"
+
+        with self.assertRaises(pmxcrypt.PmxError):
+            pmxcrypt.decrypt_file(encrypted, output, PASSWORD)
+
+        self.assertFalse(output.exists())
 
     def test_truncation_is_rejected(self) -> None:
         source = self._write("data.bin", os.urandom(4096))
@@ -188,6 +228,42 @@ class PmxcryptTests(unittest.TestCase):
                 malicious, self.dir / "expensive.out", PASSWORD
             )
 
+    def test_excessive_scrypt_memory_is_rejected(self) -> None:
+        header = pmxcrypt.HEADER_STRUCT.pack(
+            pmxcrypt.MAGIC,
+            pmxcrypt.VERSION,
+            0,
+            pmxcrypt.CHUNK_SIZE,
+            1 << 20,
+            1,
+            1,
+            b"s" * pmxcrypt.SALT_SIZE,
+            b"n" * pmxcrypt.NONCE_PREFIX_SIZE,
+            0,
+        )
+        malicious = self._write("memory.pmx", header)
+
+        with self.assertRaisesRegex(pmxcrypt.PmxError, "参数异常"):
+            pmxcrypt.decrypt_file(
+                malicious, self.dir / "memory.out", PASSWORD
+            )
+
+    def test_scrypt_memory_error_is_converted_to_user_error(self) -> None:
+        class RejectingScrypt:
+            def __init__(self, **_kwargs) -> None:
+                pass
+
+            def derive(self, _password: bytes) -> bytes:
+                raise MemoryError("not enough memory")
+
+        source = self._write("scrypt.txt", b"data")
+        with mock.patch.object(pmxcrypt, "Scrypt", RejectingScrypt):
+            with self.assertRaisesRegex(pmxcrypt.PmxError, "密钥派生参数"):
+                pmxcrypt.encrypt_file(
+                    source, self.dir / "scrypt.pmx", PASSWORD
+                )
+        self.assertFalse((self.dir / "scrypt.pmx").exists())
+
     def test_existing_output_is_not_overwritten(self) -> None:
         source = self._write("source.txt", b"data")
         output = self.dir / "source.pmx"
@@ -208,6 +284,136 @@ class PmxcryptTests(unittest.TestCase):
 
         self.assertEqual(output.read_bytes(), b"created by another process")
         self.assertEqual(list(self.dir.glob(".*.tmp-*")), [])
+
+    def test_exclusive_copy_fallback_when_hardlinks_are_unsupported(self) -> None:
+        output = self.dir / "fallback.out"
+        link_error = OSError(errno.EOPNOTSUPP, "hard links unsupported")
+
+        with mock.patch.object(pmxcrypt.os, "link", side_effect=link_error):
+            with pmxcrypt._atomic_writer(output, overwrite=False) as fp:
+                fp.write(b"fallback data")
+
+        self.assertEqual(output.read_bytes(), b"fallback data")
+        self.assertEqual(list(self.dir.glob(".*.tmp-*")), [])
+
+    def test_recursive_output_preserves_directory_structure(self) -> None:
+        source_dir = self.dir / "input"
+        for directory, content in (("a", b"first"), ("b", b"second")):
+            target = source_dir / directory / "same.txt"
+            target.parent.mkdir(parents=True)
+            target.write_bytes(content)
+        encrypted_dir = self.dir / "encrypted"
+
+        result = self._main([
+            "encrypt", "-r", str(source_dir), "-o", str(encrypted_dir)
+        ])
+
+        self.assertEqual(result, 0)
+        self.assertTrue(encrypted_dir.is_dir())
+        self.assertTrue((encrypted_dir / "a" / "same.txt.pmx").is_file())
+        self.assertTrue((encrypted_dir / "b" / "same.txt.pmx").is_file())
+
+        restored_dir = self.dir / "restored"
+        result = self._main([
+            "decrypt", "-r", str(encrypted_dir), "-o", str(restored_dir)
+        ])
+        self.assertEqual(result, 0)
+        self.assertEqual((restored_dir / "a" / "same.txt").read_bytes(), b"first")
+        self.assertEqual((restored_dir / "b" / "same.txt").read_bytes(), b"second")
+
+    def test_recursive_output_path_is_created_as_directory_for_one_file(self) -> None:
+        source = self.dir / "only" / "single.txt"
+        source.parent.mkdir()
+        source.write_bytes(b"single")
+        output = self.dir / "not-an-existing-output-file"
+
+        result = self._main([
+            "encrypt", "-r", str(source.parent), "-o", str(output)
+        ])
+
+        self.assertEqual(result, 0)
+        self.assertTrue(output.is_dir())
+        self.assertTrue((output / "single.txt.pmx").is_file())
+
+    def test_output_name_collision_is_rejected_before_processing(self) -> None:
+        first = self.dir / "a" / "same.txt"
+        second = self.dir / "b" / "same.txt"
+        first.parent.mkdir()
+        second.parent.mkdir()
+        first.write_bytes(b"first")
+        second.write_bytes(b"second")
+        output = self.dir / "output"
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = self._main([
+                "encrypt", str(first), str(second), "-o", str(output)
+            ])
+
+        self.assertEqual(result, 1)
+        self.assertIn("同一输出路径", stderr.getvalue())
+        self.assertEqual(list(output.glob("**/*.pmx")), [])
+
+    def test_cli_continues_after_one_file_fails(self) -> None:
+        first = self._write("first.txt", b"first")
+        second = self._write("second.txt", b"second")
+        encrypted_first = pmxcrypt.encrypt_file(
+            first, self.dir / "first.pmx", PASSWORD
+        )
+        encrypted_second = pmxcrypt.encrypt_file(
+            second, self.dir / "second.pmx", PASSWORD
+        )
+        damaged = bytearray(encrypted_first.read_bytes())
+        damaged[-1] ^= 1
+        encrypted_first.write_bytes(damaged)
+        output = self.dir / "batch-output"
+
+        result = self._main([
+            "decrypt",
+            str(encrypted_first),
+            str(encrypted_second),
+            "-o",
+            str(output),
+        ])
+
+        self.assertEqual(result, 1)
+        self.assertFalse((output / "first.txt").exists())
+        self.assertEqual((output / "second.txt").read_bytes(), b"second")
+
+    def test_collect_files_excludes_output_directory_and_hardlinks(self) -> None:
+        root = self.dir / "collect"
+        output = root / "output"
+        output.mkdir(parents=True)
+        (output / "old.pmx").write_bytes(b"ignored")
+        source = root / "source.pmx"
+        source.write_bytes(b"source")
+
+        files = pmxcrypt.collect_files(
+            [str(root)],
+            "decrypt",
+            True,
+            exclude_dirs=[output],
+        )
+        self.assertEqual(files, [source])
+
+        if os.name == "posix":
+            alias = root / "alias.pmx"
+            os.link(source, alias)
+            files = pmxcrypt.collect_files(
+                [str(root)],
+                "decrypt",
+                True,
+                exclude_dirs=[output],
+            )
+            self.assertEqual(len(files), 1)
+
+    def test_argparse_errors_use_exit_code_two(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as raised:
+                pmxcrypt.main(["encrypt"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("usage:", stderr.getvalue())
 
     @unittest.skipUnless(os.name == "posix", "硬链接测试仅适用于 POSIX")
     def test_output_alias_of_source_is_rejected(self) -> None:
@@ -299,6 +505,64 @@ class PmxcryptTests(unittest.TestCase):
         self.assertEqual(calls[-1], (len(data), len(data)))
         self.assertEqual(calls[0], (0, len(data)))
 
+    def test_decrypt_progress_reaches_ciphertext_total(self) -> None:
+        source = self._write("decrypt-progress.txt", b"one small file")
+        encrypted = pmxcrypt.encrypt_file(
+            source, self.dir / "decrypt-progress.pmx", PASSWORD
+        )
+        calls: list[tuple[int, int]] = []
+
+        pmxcrypt.decrypt_file(
+            encrypted,
+            self.dir / "decrypt-progress.out",
+            PASSWORD,
+            on_progress=lambda done, total: calls.append((done, total)),
+        )
+
+        self.assertTrue(calls)
+        self.assertEqual(calls[0][0], 0)
+        self.assertEqual(calls[-1][0], calls[-1][1])
+
+    def test_info_reports_ciphertext_size_without_header(self) -> None:
+        source = self._write("info.txt", b"six byt")
+        encrypted = pmxcrypt.encrypt_file(
+            source, self.dir / "info.pmx", PASSWORD
+        )
+        with open(encrypted, "rb") as fp:
+            header = pmxcrypt._read_header(fp)
+        expected = encrypted.stat().st_size - len(header.raw)
+
+        captured = io.StringIO()
+        with contextlib.redirect_stdout(captured):
+            self.assertEqual(
+                pmxcrypt.cmd_info(argparse.Namespace(file=str(encrypted))),
+                0,
+            )
+
+        self.assertIn(
+            f"密文总大小：  {pmxcrypt.format_size(expected)}",
+            captured.getvalue(),
+        )
+        self.assertIn(
+            f"文件总大小：  {pmxcrypt.format_size(encrypted.stat().st_size)}",
+            captured.getvalue(),
+        )
+
+    def test_restored_name_is_limited_and_portable(self) -> None:
+        source = self.dir / "safe.pmx"
+        safe = pmxcrypt._safe_name("字" * 1000 + ".txt", source)
+        self.assertLessEqual(
+            len(safe.encode("utf-8")),
+            pmxcrypt.MAX_RESTORED_NAME_BYTES,
+        )
+        self.assertTrue(safe.endswith(".txt"))
+        self.assertIn("~", safe)
+        self.assertEqual(pmxcrypt._safe_name("CON.txt", source), "_CON.txt")
+        self.assertEqual(
+            pmxcrypt._safe_name('bad<>:"|?*.txt', source),
+            "bad_______.txt",
+        )
+
     def test_cancel_before_start(self) -> None:
         source = self._write("cancel.txt", b"x" * 100)
         event = threading.Event()
@@ -313,7 +577,7 @@ class PmxcryptTests(unittest.TestCase):
             )
         self.assertFalse((self.dir / "cancel.pmx").exists())
 
-    def test_remove_keeps_source_modified_during_encryption(self) -> None:
+    def test_remove_does_not_commit_output_when_source_changes(self) -> None:
         source = self._write("changing.txt", b"x" * 4096)
         changed = False
 
@@ -334,7 +598,40 @@ class PmxcryptTests(unittest.TestCase):
             )
 
         self.assertTrue(source.exists())
-        self.assertTrue((self.dir / "changing.pmx").exists())
+        self.assertFalse((self.dir / "changing.pmx").exists())
+        self.assertEqual(list(self.dir.glob(".*.tmp-*")), [])
+
+    def test_remove_does_not_commit_output_when_encrypted_source_changes(
+        self,
+    ) -> None:
+        source = self._write("changing-encrypted.txt", b"x" * 4096)
+        encrypted = pmxcrypt.encrypt_file(
+            source, self.dir / "changing-encrypted.pmx", PASSWORD
+        )
+        original = encrypted.stat()
+        changed = False
+
+        def on_progress(done: int, total: int) -> None:
+            nonlocal changed
+            if done >= total and not changed:
+                changed = True
+                os.utime(
+                    encrypted,
+                    ns=(original.st_atime_ns, original.st_mtime_ns + 1_000_000),
+                )
+
+        with self.assertRaisesRegex(pmxcrypt.PmxError, "源文件发生变化"):
+            pmxcrypt.decrypt_file(
+                encrypted,
+                self.dir / "changing-encrypted.out",
+                PASSWORD,
+                remove=True,
+                on_progress=on_progress,
+            )
+
+        self.assertTrue(encrypted.exists())
+        self.assertFalse((self.dir / "changing-encrypted.out").exists())
+        self.assertEqual(list(self.dir.glob(".*.tmp-*")), [])
 
     def test_short_encryption_password_is_rejected(self) -> None:
         source = self._write("short.txt", b"data")

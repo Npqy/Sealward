@@ -10,7 +10,7 @@ if [[ ! -x "$PYTHON" ]]; then
     echo "请先在项目目录创建虚拟环境并安装依赖：" >&2
     echo "  python3 -m venv .venv" >&2
     echo "  source .venv/bin/activate" >&2
-    echo "  python -m pip install -r requirements.txt" >&2
+    echo "  python -m pip install -r requirements-gui.txt" >&2
     exit 1
 fi
 

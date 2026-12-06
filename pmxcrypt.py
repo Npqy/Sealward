@@ -25,6 +25,7 @@ import getpass
 import hashlib
 import os
 import secrets
+import shutil
 import stat
 import struct
 import sys
@@ -44,9 +45,10 @@ try:  # 进度条是可选的
 except ImportError:  # pragma: no cover
     tqdm = None
 
-__version__ = "1.2.2"
+__version__ = "1.3.0"
 
 ProgressCallback = Callable[[int, int], None]
+StatusCallback = Callable[[str], None]
 
 # ---------------------------------------------------------------------------
 # 文件格式常量
@@ -69,7 +71,8 @@ SCRYPT_P = 1
 MIN_CHUNK = 1 << 12
 MAX_CHUNK = 1 << 26
 MAX_NAME = 4096
-MAX_SCRYPT_COST = 1 << 20     # 128 * n * r 的上限（约 128 MiB 内存）
+MAX_RESTORED_NAME_BYTES = 240
+MAX_SCRYPT_MEMORY = 32 * (1 << 20)
 MAX_SCRYPT_WORK = 1 << 20     # n * r * p 的上限，避免恶意文件头造成长时间计算
 MAX_PASSWORD_FILE_LINE = 64 * 1024
 
@@ -105,7 +108,9 @@ def _valid_params(chunk_size: int, n: int, r: int, p: int) -> bool:
         return False
     if not (1 <= r <= 32) or not (1 <= p <= 16):
         return False
-    if n * r > MAX_SCRYPT_COST:
+    # OpenSSL 会为 scrypt 分配约 128 * n * r 字节。把上限限制在 32 MiB，
+    # 既覆盖当前默认参数，也避免恶意文件头迫使进程申请超大内存。
+    if n * r * 128 > MAX_SCRYPT_MEMORY:
         return False
     if n * r * p > MAX_SCRYPT_WORK:
         return False
@@ -165,7 +170,10 @@ def _read_header(fp: BinaryIO) -> HeaderInfo:
 
 
 def _build_header(name: str, salt: bytes, prefix: bytes) -> bytes:
-    name_bytes = name.encode("utf-8")
+    try:
+        name_bytes = name.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise PmxError("文件名不是有效的 UTF-8，请重命名后再加密") from exc
     if len(name_bytes) > MAX_NAME:
         raise PmxError("文件名太长，无法写入加密文件头")
     return HEADER_STRUCT.pack(
@@ -187,7 +195,12 @@ def _build_header(name: str, salt: bytes, prefix: bytes) -> bytes:
 # ---------------------------------------------------------------------------
 def _derive_key(password: bytes, salt: bytes, n: int = SCRYPT_N,
                 r: int = SCRYPT_R, p: int = SCRYPT_P) -> bytes:
-    return Scrypt(salt=salt, length=KEY_SIZE, n=n, r=r, p=p).derive(password)
+    try:
+        return Scrypt(
+            salt=salt, length=KEY_SIZE, n=n, r=r, p=p
+        ).derive(password)
+    except (MemoryError, OverflowError, ValueError) as exc:
+        raise PmxError("密钥派生参数超出本机支持范围") from exc
 
 
 def _nonce(prefix: bytes, index: int) -> bytes:
@@ -312,6 +325,7 @@ def _is_unsafe_name_char(char: str) -> bool:
     return (
         codepoint < 0x20
         or 0x7F <= codepoint <= 0x9F
+        or 0xD800 <= codepoint <= 0xDFFF
         or codepoint in (0x2028, 0x2029)
         or codepoint in _BIDI_CONTROLS
     )
@@ -372,6 +386,7 @@ def _install_temp(tmp: Path, dst: Path, overwrite: bool) -> None:
     """
     if overwrite:
         os.replace(tmp, dst)
+        _sync_directory(dst.parent)
         return
 
     if os.name == "nt":
@@ -379,6 +394,7 @@ def _install_temp(tmp: Path, dst: Path, overwrite: bool) -> None:
             os.rename(tmp, dst)
         except FileExistsError as exc:
             raise PmxError(f"输出文件已存在：{dst}") from exc
+        _sync_directory(dst.parent)
         return
 
     try:
@@ -386,10 +402,62 @@ def _install_temp(tmp: Path, dst: Path, overwrite: bool) -> None:
     except FileExistsError as exc:
         raise PmxError(f"输出文件已存在：{dst}") from exc
     except OSError as exc:
-        raise PmxError(
-            f"无法安全地创建输出文件（文件系统不支持原子不覆盖写入）：{exc}"
-        ) from exc
-    tmp.unlink()
+        try:
+            _copy_exclusive(tmp, dst)
+        except FileExistsError as copy_exc:
+            raise PmxError(f"输出文件已存在：{dst}") from copy_exc
+        except OSError as copy_exc:
+            raise PmxError(
+                "无法安全地创建输出文件（原子硬链接和排他复制均失败）："
+                f"{exc}; {copy_exc}"
+            ) from copy_exc
+    _sync_directory(dst.parent)
+    try:
+        tmp.unlink()
+    except OSError:
+        # 输出已经成功提交，临时文件清理失败不应把成功操作报告为失败。
+        pass
+
+
+def _copy_exclusive(src: Path, dst: Path) -> None:
+    """不支持硬链接时，用 O_EXCL 排他创建目标并复制。"""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(dst, flags, 0o600)
+    try:
+        fout = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        dst.unlink(missing_ok=True)
+        raise
+    try:
+        with fout, open(src, "rb") as fin:
+            shutil.copyfileobj(fin, fout, CHUNK_SIZE)
+            fout.flush()
+            os.fsync(fout.fileno())
+    except BaseException:
+        try:
+            dst.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _sync_directory(path: Path) -> None:
+    """尽力同步目录项，降低崩溃后 rename/link 丢失的概率。"""
+    if os.name != "posix":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        # 部分网络文件系统不支持目录 fsync；文件内容已经 fsync。
+        pass
+    finally:
+        os.close(fd)
 
 
 @contextmanager
@@ -434,17 +502,67 @@ def _encrypt_dst(src: Path, out: Path | None) -> Path:
     return out
 
 
+_WINDOWS_FORBIDDEN_NAME_CHARS = frozenset('<>:"/\\|?*')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL"]
+    + [f"COM{i}" for i in range(1, 10)]
+    + [f"LPT{i}" for i in range(1, 10)]
+)
+
+
+def _truncate_utf8_name(name: str, max_bytes: int) -> str:
+    if len(name.encode("utf-8")) <= max_bytes:
+        return name
+
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+    suffix = Path(name).suffix
+    if len(suffix.encode("utf-8")) > 32:
+        suffix = ""
+    stem = name[: -len(suffix)] if suffix and name != suffix else name
+    marker = f"~{digest}"
+
+    fixed_size = len(marker.encode("utf-8")) + len(suffix.encode("utf-8"))
+    if fixed_size >= max_bytes:
+        suffix = ""
+        stem = name
+        fixed_size = len(marker.encode("utf-8"))
+
+    budget = max_bytes - fixed_size
+    kept: list[str] = []
+    used = 0
+    for char in stem:
+        encoded = char.encode("utf-8")
+        if used + len(encoded) > budget:
+            break
+        kept.append(char)
+        used += len(encoded)
+
+    prefix = "".join(kept) or "restored"
+    result = prefix + marker + suffix
+    if len(result.encode("utf-8")) <= max_bytes:
+        return result
+    return digest + suffix
+
+
 def _safe_name(name: str, src: Path) -> str:
     # 只取 basename，防止恶意文件头把文件写到其他目录；同时替换终端控制
     # 字符和双向文本控制符，避免自动恢复出带有欺骗性的文件名。
     base = Path(name.replace("\\", "/")).name
-    base = "".join("_" if _is_unsafe_name_char(char) else char for char in base)
+    base = "".join(
+        "_" if _is_unsafe_name_char(char) or char in _WINDOWS_FORBIDDEN_NAME_CHARS
+        else char
+        for char in base
+    )
+    base = base.rstrip(" .")
     if base in ("", ".", ".."):
         if src.name.endswith(SUFFIX):
             base = src.name[: -len(SUFFIX)]
         if base in ("", ".", ".."):
             base = src.name + ".dec"
-    return base
+
+    if base.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        base = "_" + base
+    return _truncate_utf8_name(base, MAX_RESTORED_NAME_BYTES)
 
 
 def _decrypt_dst(src: Path, out: Path | None, name: str) -> Path:
@@ -464,7 +582,7 @@ def _source_version(file_stat: os.stat_result) -> tuple[int, int, int, int]:
     )
 
 
-def _remove_source_after_processing(
+def _assert_source_unchanged(
     src: Path,
     before: os.stat_result,
     after: os.stat_result,
@@ -476,9 +594,18 @@ def _remove_source_after_processing(
     try:
         current = src.stat()
     except OSError as exc:
-        raise PmxError(f"{action}完成，但检查源文件失败，已保留源文件：{exc}") from exc
+        raise PmxError(f"{action}期间检查源文件失败，已停止处理：{exc}") from exc
     if _source_version(current) != expected:
         raise PmxError(f"{action}期间源文件路径被替换，为安全起见已保留源文件")
+
+
+def _remove_source_after_processing(
+    src: Path,
+    before: os.stat_result,
+    after: os.stat_result,
+    action: str,
+) -> None:
+    _assert_source_unchanged(src, before, after, action)
     try:
         src.unlink()
     except OSError as exc:
@@ -491,6 +618,7 @@ def _remove_source_after_processing(
 def encrypt_file(src: Path, out: Path | None, password: bytes, *,
                  force: bool = False, remove: bool = False,
                  on_progress: ProgressCallback | None = None,
+                 on_status: StatusCallback | None = None,
                  cancel: threading.Event | None = None) -> Path:
     if not src.is_file():
         raise PmxError(f"不是有效的文件：{src}")
@@ -510,9 +638,15 @@ def encrypt_file(src: Path, out: Path | None, password: bytes, *,
     header = _build_header(src.name, salt, prefix)
     header_digest = hashlib.sha256(header).digest()
 
+    if on_status is not None:
+        on_status("正在派生密钥…")
     key = _derive_key(password, salt)
+    if cancel is not None and cancel.is_set():
+        raise PmxError("操作已取消")
     aesgcm = AESGCM(key)
 
+    if on_status is not None:
+        on_status("正在处理数据…")
     total = src.stat().st_size
     index = 0
     source_before: os.stat_result | None = None
@@ -546,6 +680,10 @@ def encrypt_file(src: Path, out: Path | None, password: bytes, *,
                     )
                 )
             source_after = os.fstat(fin.fileno())
+            if remove:
+                _assert_source_unchanged(
+                    src, source_before, source_after, "加密"
+                )
 
     if remove and source_before is not None and source_after is not None:
         _remove_source_after_processing(src, source_before, source_after, "加密")
@@ -555,6 +693,7 @@ def encrypt_file(src: Path, out: Path | None, password: bytes, *,
 def decrypt_file(src: Path, out: Path | None, password: bytes, *,
                  force: bool = False, remove: bool = False,
                  on_progress: ProgressCallback | None = None,
+                 on_status: StatusCallback | None = None,
                  cancel: threading.Event | None = None) -> Path:
     if not src.is_file():
         raise PmxError(f"不是有效的文件：{src}")
@@ -572,10 +711,16 @@ def decrypt_file(src: Path, out: Path | None, password: bytes, *,
         dst = _decrypt_dst(src, out, name)
         _check_output(dst, src, force)
 
+        if on_status is not None:
+            on_status("正在派生密钥…")
         key = _derive_key(password, header.salt, header.n, header.r, header.p)
+        if cancel is not None and cancel.is_set():
+            raise PmxError("操作已取消")
         aesgcm = AESGCM(key)
         header_digest = hashlib.sha256(header.raw).digest()
 
+        if on_status is not None:
+            on_status("正在处理数据…")
         total = max(0, src.stat().st_size - len(header.raw))
         index = 0
         got_final = False
@@ -611,7 +756,7 @@ def decrypt_file(src: Path, out: Path | None, password: bytes, *,
                         raise PmxError("密码错误，或文件已损坏/被篡改")
 
                     fout.write(plaintext)
-                    bar.update(len(plaintext))
+                    bar.update(len(buf))
                     index += 1
 
                     if is_final:
@@ -626,7 +771,11 @@ def decrypt_file(src: Path, out: Path | None, password: bytes, *,
                 raise PmxError("加密文件中没有任何数据，文件可能已损坏")
             if not got_final:
                 raise PmxError("加密文件不完整（缺少结束分块），可能被截断")
-        source_after = os.fstat(fin.fileno())
+            source_after = os.fstat(fin.fileno())
+            if remove:
+                _assert_source_unchanged(
+                    src, source_before, source_after, "解密"
+                )
 
     if remove and source_before is not None and source_after is not None:
         _remove_source_after_processing(src, source_before, source_after, "解密")
@@ -636,23 +785,53 @@ def decrypt_file(src: Path, out: Path | None, password: bytes, *,
 # ---------------------------------------------------------------------------
 # 命令行辅助
 # ---------------------------------------------------------------------------
-def collect_files(paths: list[str], mode: str, recursive: bool) -> list[Path]:
+def collect_files(
+    paths: list[str],
+    mode: str,
+    recursive: bool,
+    *,
+    exclude_dirs: list[Path] | None = None,
+) -> list[Path]:
     files: list[Path] = []
     seen: set[str] = set()
+    seen_files: set[tuple[int, int]] = set()
+    excluded = {
+        os.path.normcase(os.path.abspath(path))
+        for path in (exclude_dirs or [])
+    }
 
     def add(path: Path) -> None:
         key = os.path.abspath(path)
-        if key not in seen:
-            seen.add(key)
-            files.append(path)
+        if key in seen:
+            return
+        try:
+            info = path.stat()
+        except OSError:
+            info = None
+        if info is not None:
+            identity = (info.st_dev, info.st_ino)
+            if identity in seen_files:
+                return
+            seen_files.add(identity)
+        seen.add(key)
+        files.append(path)
+
+    def warn_walk(error: OSError) -> None:
+        print(f"警告：无法读取目录：{display_text(error)}", file=sys.stderr)
 
     for raw in paths:
         path = Path(raw).expanduser()
         if path.is_dir():
             if not recursive:
                 raise PmxError(f"{path} 是目录，处理目录请加 -r/--recursive")
-            for root, dirs, names in os.walk(path):
+            for root, dirs, names in os.walk(path, onerror=warn_walk):
                 dirs.sort()
+                dirs[:] = [
+                    name for name in dirs
+                    if os.path.normcase(
+                        os.path.abspath(Path(root) / name)
+                    ) not in excluded
+                ]
                 for name in sorted(names):
                     candidate = Path(root) / name
                     if not candidate.is_file():
@@ -672,19 +851,106 @@ def collect_files(paths: list[str], mode: str, recursive: bool) -> list[Path]:
     return files
 
 
+def _requested_output_is_directory(args: argparse.Namespace) -> bool:
+    output = getattr(args, "output", None)
+    if not output:
+        return False
+    out = Path(output).expanduser()
+    if getattr(args, "recursive", False) or len(args.files) > 1:
+        return True
+    if any(Path(raw).expanduser().is_dir() for raw in args.files):
+        return True
+    return out.exists() and out.is_dir()
+
+
 def prepare_output(args: argparse.Namespace, files: list[Path]) -> Path | None:
     if not args.output:
         return None
     out = Path(args.output).expanduser()
-    if len(files) > 1:
+    if _requested_output_is_directory(args):
         if out.exists() and not out.is_dir():
-            raise PmxError(f"处理多个文件时，-o 必须是目录：{out}")
+            raise PmxError(f"此操作要求 -o 使用目录，但路径不是目录：{out}")
         out.mkdir(parents=True, exist_ok=True)
         return out
     if out.exists() and out.is_dir():
         return out
     out.parent.mkdir(parents=True, exist_ok=True)
     return out
+
+
+def _input_directory_roots(args: argparse.Namespace) -> list[Path]:
+    roots: list[Path] = []
+    for raw in args.files:
+        path = Path(raw).expanduser()
+        if path.is_dir():
+            roots.append(path)
+    return roots
+
+
+def _relative_source_path(src: Path, roots: list[Path]) -> Path:
+    candidates: list[tuple[int, Path]] = []
+    for root in roots:
+        try:
+            relative = Path(os.path.relpath(src, root))
+        except ValueError:
+            continue
+        if relative.parts and relative.parts[0] == "..":
+            continue
+        candidates.append((len(os.path.abspath(root)), relative))
+    if candidates:
+        return max(candidates, key=lambda item: item[0])[1]
+    return Path(src.name)
+
+
+def _planned_destination(
+    src: Path,
+    rel: Path,
+    output_dir: Path,
+    mode: str,
+) -> Path:
+    parent = output_dir / rel.parent
+    if mode == "encrypt":
+        return parent / (rel.name + SUFFIX)
+    with open(src, "rb") as fp:
+        header = _read_header(fp)
+    return parent / _safe_name(header.name, src)
+
+
+def build_output_plan(
+    args: argparse.Namespace,
+    files: list[Path],
+    mode: str,
+) -> list[tuple[Path, Path | None]]:
+    """预计算所有输出目标，提前发现重名和已有文件冲突。"""
+    out = prepare_output(args, files)
+    if out is None:
+        return [(src, None) for src in files]
+
+    roots = _input_directory_roots(args)
+    use_directory = _requested_output_is_directory(args) or out.is_dir()
+    if not use_directory and len(files) != 1:
+        raise PmxError(f"处理多个文件时，-o 必须是目录：{out}")
+
+    plan: list[tuple[Path, Path | None]] = []
+    destinations: dict[str, Path] = {}
+    for src in files:
+        if use_directory:
+            rel = _relative_source_path(src, roots)
+            dst = _planned_destination(src, rel, out, mode)
+        else:
+            dst = out
+
+        destination_key = os.path.normcase(os.path.abspath(dst))
+        previous = destinations.get(destination_key)
+        if previous is not None:
+            raise PmxError(
+                "多个源文件会写入同一输出路径，请调整输入或输出目录："
+                f"{display_text(previous)} 与 {display_text(src)}"
+            )
+        destinations[destination_key] = src
+        _check_output(dst, src, getattr(args, "force", False))
+        plan.append((src, dst))
+    return plan
 
 
 def _require_password_length(value: str | bytes) -> None:
@@ -758,38 +1024,94 @@ def read_password(args: argparse.Namespace, *, confirm: bool) -> bytes:
     return first.encode("utf-8")
 
 
-def cmd_encrypt(args: argparse.Namespace) -> int:
-    files = collect_files(args.files, "encrypt", args.recursive)
-    out = prepare_output(args, files)
-    password = read_password(args, confirm=True)
+def _run_file_plan(
+    plan: list[tuple[Path, Path | None]],
+    password: bytes,
+    *,
+    operation: Callable[..., Path],
+    action: str,
+    force: bool,
+    remove: bool,
+) -> int:
+    succeeded = 0
+    failures: list[tuple[Path, str]] = []
 
-    for i, src in enumerate(files, 1):
-        prefix = f"[{i}/{len(files)}] " if len(files) > 1 else ""
-        print(f"{prefix}加密 {display_text(src)}", file=sys.stderr)
-        dst = encrypt_file(
-            src, out, password, force=args.force, remove=args.remove
+    for index, (src, dst) in enumerate(plan, 1):
+        prefix = f"[{index}/{len(plan)}] " if len(plan) > 1 else ""
+        print(f"{prefix}{action} {display_text(src)}", file=sys.stderr)
+        try:
+            result = operation(
+                src,
+                dst,
+                password,
+                force=force,
+                remove=remove,
+            )
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            message = display_text(exc)
+            failures.append((src, message))
+            print(f"{prefix}失败：{message}", file=sys.stderr)
+            continue
+        succeeded += 1
+        print(f"{prefix}完成 -> {display_text(result)}", file=sys.stderr)
+
+    if failures:
+        print(
+            f"{action}结束：成功 {succeeded} 个，失败 {len(failures)} 个。",
+            file=sys.stderr,
         )
-        print(f"{prefix}完成 -> {display_text(dst)}", file=sys.stderr)
-
-    print(f"已加密 {len(files)} 个文件。")
+        return 1
+    print(f"已{action} {succeeded} 个文件。")
     return 0
+
+
+def _output_exclusion(args: argparse.Namespace) -> list[Path] | None:
+    if (
+        getattr(args, "output", None)
+        and _requested_output_is_directory(args)
+    ):
+        return [Path(args.output).expanduser()]
+    return None
+
+
+def cmd_encrypt(args: argparse.Namespace) -> int:
+    files = collect_files(
+        args.files,
+        "encrypt",
+        args.recursive,
+        exclude_dirs=_output_exclusion(args),
+    )
+    plan = build_output_plan(args, files, "encrypt")
+    password = read_password(args, confirm=True)
+    return _run_file_plan(
+        plan,
+        password,
+        operation=encrypt_file,
+        action="加密",
+        force=args.force,
+        remove=args.remove,
+    )
 
 
 def cmd_decrypt(args: argparse.Namespace) -> int:
-    files = collect_files(args.files, "decrypt", args.recursive)
-    out = prepare_output(args, files)
+    files = collect_files(
+        args.files,
+        "decrypt",
+        args.recursive,
+        exclude_dirs=_output_exclusion(args),
+    )
+    plan = build_output_plan(args, files, "decrypt")
     password = read_password(args, confirm=False)
-
-    for i, src in enumerate(files, 1):
-        prefix = f"[{i}/{len(files)}] " if len(files) > 1 else ""
-        print(f"{prefix}解密 {display_text(src)}", file=sys.stderr)
-        dst = decrypt_file(
-            src, out, password, force=args.force, remove=args.remove
-        )
-        print(f"{prefix}完成 -> {display_text(dst)}", file=sys.stderr)
-
-    print(f"已解密 {len(files)} 个文件。")
-    return 0
+    return _run_file_plan(
+        plan,
+        password,
+        operation=decrypt_file,
+        action="解密",
+        force=args.force,
+        remove=args.remove,
+    )
 
 
 def cmd_info(args: argparse.Namespace) -> int:
@@ -799,7 +1121,8 @@ def cmd_info(args: argparse.Namespace) -> int:
     with open(path, "rb") as fp:
         header = _read_header(fp)
         fp.seek(0, os.SEEK_END)
-        cipher_size = fp.tell()
+        file_size = fp.tell()
+    cipher_size = max(0, file_size - len(header.raw))
 
     print(f"文件：        {display_text(path)}")
     print(f"格式版本：    {header.version}")
@@ -809,6 +1132,7 @@ def cmd_info(args: argparse.Namespace) -> int:
     print(f"密钥派生：    scrypt (n={header.n}, r={header.r}, p={header.p})")
     print(f"文件头大小：  {len(header.raw)} 字节")
     print(f"密文总大小：  {format_size(cipher_size)}")
+    print(f"文件总大小：  {format_size(file_size)}")
     return 0
 
 
@@ -837,7 +1161,10 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("files", nargs="+", metavar="FILE", help="文件或目录")
         sp.add_argument(
             "-o", "--output", metavar="PATH",
-            help="输出文件或输出目录（多个文件时必须是目录）",
+            help=(
+                "输出文件或输出目录；多文件、目录输入或 -r 时按目录处理，"
+                "并保留相对目录结构"
+            ),
         )
         sp.add_argument(
             "-r", "--recursive", action="store_true",
@@ -881,6 +1208,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("未知命令")
         return 2
     except PmxError as exc:
+        print(f"错误：{display_text(exc)}", file=sys.stderr)
+        return 1
+    except (MemoryError, UnicodeError) as exc:
         print(f"错误：{display_text(exc)}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

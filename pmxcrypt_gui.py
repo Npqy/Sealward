@@ -53,6 +53,7 @@ import pmxcrypt
 class CryptWorker(QThread):
     progressChanged = pyqtSignal(int, int, str, int, int)  # 序号, 总数, 文件名, done, total
     logMessage = pyqtSignal(str, str)                      # 文本, 类型
+    statusMessage = pyqtSignal(str)
     done = pyqtSignal(int, int, bool, str)                 # 成功, 失败, 是否取消, 最后输出目录
 
     def __init__(self, mode: str, files: list[Path], password: bytes,
@@ -111,6 +112,7 @@ class CryptWorker(QThread):
                         force=self.force,
                         remove=self.remove,
                         on_progress=on_progress,
+                        on_status=self.statusMessage.emit,
                         cancel=self._cancel,
                     )
                 else:
@@ -121,6 +123,7 @@ class CryptWorker(QThread):
                         force=self.force,
                         remove=self.remove,
                         on_progress=on_progress,
+                        on_status=self.statusMessage.emit,
                         cancel=self._cancel,
                     )
             except pmxcrypt.PmxError as exc:
@@ -149,6 +152,65 @@ class CryptWorker(QThread):
         # 工作线程结束前尽快释放内存中的密码引用。
         self.password = b""
         self.done.emit(ok, failed, cancelled, last_out)
+
+
+# ---------------------------------------------------------------------------
+# 文件扫描线程
+# ---------------------------------------------------------------------------
+class ScanWorker(QThread):
+    resultReady = pyqtSignal(list, int, list)  # (文件, 大小), 缺失路径, 警告
+
+    def __init__(self, mode: str, paths: list[str],
+                 parent: QWidget | None = None):
+        super().__init__(parent)
+        self.mode = mode
+        self.paths = paths
+
+    def run(self) -> None:
+        entries: list[tuple[str, int]] = []
+        missing = 0
+        warnings: list[str] = []
+
+        def add_file(path: Path) -> None:
+            try:
+                if not path.is_file():
+                    return
+                size = path.stat().st_size
+            except OSError as exc:
+                warnings.append(f"无法读取文件 {path}：{exc}")
+                return
+            entries.append((str(path), size))
+
+        for raw in self.paths:
+            if self.isInterruptionRequested():
+                return
+            path = Path(raw).expanduser()
+            if path.is_dir():
+                def onerror(error: OSError) -> None:
+                    warnings.append(f"无法读取目录：{error}")
+
+                for root, dirs, names in os.walk(path, onerror=onerror):
+                    if self.isInterruptionRequested():
+                        return
+                    dirs.sort()
+                    for name in sorted(names):
+                        item = Path(root) / name
+                        if self.mode == "encrypt" and item.name.endswith(
+                            pmxcrypt.SUFFIX
+                        ):
+                            continue
+                        if (
+                            self.mode == "decrypt"
+                            and not item.name.endswith(pmxcrypt.SUFFIX)
+                        ):
+                            continue
+                        add_file(item)
+            elif path.is_file():
+                add_file(path)
+            else:
+                missing += 1
+
+        self.resultReady.emit(entries, missing, warnings)
 
 
 # ---------------------------------------------------------------------------
@@ -202,7 +264,10 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.worker: CryptWorker | None = None
+        self.scan_worker: ScanWorker | None = None
         self._running = False
+        self._scanning = False
+        self._shortcuts: list[QShortcut] = []
         self._current_mode = "encrypt"
         self._settings = QSettings("pmxcrypt", "gui")
 
@@ -210,6 +275,9 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(_make_icon())
         self.resize(900, 810)
         self.setMinimumSize(760, 700)
+        saved_geometry = self._settings.value("geometry")
+        if saved_geometry:
+            self.restoreGeometry(saved_geometry)
 
         self._build_ui()
         self._connect_signals()
@@ -401,15 +469,33 @@ class MainWindow(QMainWindow):
         self.cancel_btn.clicked.connect(self.cancel_processing)
         self.file_list.filesDropped.connect(self.add_paths)
 
-        QShortcut(QKeySequence("Ctrl+O"), self, activated=self.choose_files)
-        QShortcut(QKeySequence("Ctrl+Shift+O"), self, activated=self.choose_folder)
-        QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.start_processing)
-        QShortcut(QKeySequence("Ctrl+Enter"), self, activated=self.start_processing)
-        QShortcut(QKeySequence("Delete"), self.file_list, activated=self.remove_selected)
+        self._shortcuts = [
+            QShortcut(
+                QKeySequence("Ctrl+O"), self, activated=self.choose_files
+            ),
+            QShortcut(
+                QKeySequence("Ctrl+Shift+O"), self,
+                activated=self.choose_folder,
+            ),
+            QShortcut(
+                QKeySequence("Ctrl+Return"), self,
+                activated=self.start_processing,
+            ),
+            QShortcut(
+                QKeySequence("Ctrl+Enter"), self,
+                activated=self.start_processing,
+            ),
+            QShortcut(
+                QKeySequence("Delete"), self.file_list,
+                activated=self.remove_selected,
+            ),
+        ]
 
     def _update_mode_ui(self) -> None:
         encrypt = self.radio_encrypt.isChecked()
-        self._current_mode = "encrypt" if encrypt else "decrypt"
+        new_mode = "encrypt" if encrypt else "decrypt"
+        mode_changed = new_mode != self._current_mode
+        self._current_mode = new_mode
         self.confirm_label.setVisible(encrypt)
         self.confirm_edit.setVisible(encrypt)
         self.start_btn.setText("开始加密" if encrypt else "开始解密")
@@ -423,6 +509,24 @@ class MainWindow(QMainWindow):
             if encrypt
             else "仅解密 .pmx 文件，输出名取自加密文件头"
         )
+        if mode_changed and hasattr(self, "file_list"):
+            self._filter_file_list_for_mode()
+
+    def _filter_file_list_for_mode(self) -> None:
+        removed = 0
+        for row in range(self.file_list.count() - 1, -1, -1):
+            item = self.file_list.item(row)
+            key = item.data(Qt.UserRole)
+            is_pmx = str(key).endswith(pmxcrypt.SUFFIX)
+            matches = is_pmx if self._current_mode == "decrypt" else not is_pmx
+            if not matches:
+                self.file_list.takeItem(row)
+                removed += 1
+        if removed:
+            self._update_count()
+            self._append_log(
+                f"切换模式后移除了 {removed} 个不匹配的文件。", "muted"
+            )
 
     def _toggle_password_visibility(self, checked: bool) -> None:
         mode = QLineEdit.Normal if checked else QLineEdit.Password
@@ -461,37 +565,29 @@ class MainWindow(QMainWindow):
         return str(Path.home())
 
     def add_paths(self, paths: list[str]) -> None:
-        if self._running:
+        if self._running or self._scanning or not paths:
             return
+        self._set_scanning(True)
+        self.scan_worker = ScanWorker(self._current_mode, paths, self)
+        self.scan_worker.resultReady.connect(self._on_scan_result)
+        self.scan_worker.finished.connect(self._on_scan_finished)
+        self.scan_worker.finished.connect(self.scan_worker.deleteLater)
+        self.scan_worker.start()
+
+    def _on_scan_result(
+        self,
+        entries: list[tuple[str, int]],
+        missing: int,
+        warnings: list[str],
+    ) -> None:
         mode = self._current_mode
-        candidates: list[Path] = []
-        missing = 0
-
-        for raw in paths:
-            path = Path(raw).expanduser()
-            if path.is_dir():
-                for root, dirs, names in os.walk(path):
-                    dirs.sort()
-                    for name in sorted(names):
-                        item = Path(root) / name
-                        if not item.is_file():
-                            continue
-                        if mode == "encrypt" and item.name.endswith(pmxcrypt.SUFFIX):
-                            continue
-                        if mode == "decrypt" and not item.name.endswith(pmxcrypt.SUFFIX):
-                            continue
-                        candidates.append(item)
-            elif path.is_file():
-                candidates.append(path)
-            else:
-                missing += 1
-
         existing = {
             self.file_list.item(i).data(Qt.UserRole)
             for i in range(self.file_list.count())
         }
         added = 0
-        for item in candidates:
+        for raw, size in entries:
+            item = Path(raw)
             try:
                 key = str(item.resolve())
             except OSError:
@@ -502,6 +598,7 @@ class MainWindow(QMainWindow):
             shown = pmxcrypt.display_text(item)
             row = QListWidgetItem(shown)
             row.setData(Qt.UserRole, key)
+            row.setData(Qt.UserRole + 1, size)
             row.setToolTip(html.escape(shown))
             self.file_list.addItem(row)
             added += 1
@@ -509,16 +606,42 @@ class MainWindow(QMainWindow):
         if added:
             self._update_count()
             self._append_log(f"已添加 {added} 个文件。", "info")
-        elif candidates:
+        elif entries:
             self._append_log("这些文件已经在列表中。", "muted")
 
         if missing:
             self._append_log(f"有 {missing} 个路径不存在，已跳过。", "muted")
-        if not candidates and not missing and paths:
+        for warning in warnings:
+            self._append_log(f"警告：{warning}", "err")
+        if not entries and not missing and not warnings:
             if mode == "decrypt":
                 self._append_log("目录中没有找到 .pmx 文件。", "muted")
             else:
                 self._append_log("没有找到可加密的文件。", "muted")
+
+    def _on_scan_finished(self) -> None:
+        self._set_scanning(False)
+        if self.sender() is self.scan_worker:
+            self.scan_worker = None
+
+    def _set_scanning(self, scanning: bool) -> None:
+        self._scanning = scanning
+        self.status_label.setText("正在扫描文件…" if scanning else "就绪")
+        for widget in (
+            self.radio_encrypt,
+            self.radio_decrypt,
+            self.file_list,
+            self.add_files_btn,
+            self.add_folder_btn,
+            self.remove_btn,
+            self.clear_btn,
+            self.start_btn,
+        ):
+            widget.setEnabled(not scanning)
+        if scanning:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+        else:
+            QApplication.restoreOverrideCursor()
 
     def remove_selected(self) -> None:
         if self._running:
@@ -542,11 +665,16 @@ class MainWindow(QMainWindow):
         count = self.file_list.count()
         total = 0
         for i in range(count):
-            key = self.file_list.item(i).data(Qt.UserRole)
-            try:
-                total += os.path.getsize(key)
-            except OSError:
-                pass
+            item = self.file_list.item(i)
+            size = item.data(Qt.UserRole + 1)
+            if size is not None:
+                total += int(size)
+            else:
+                key = item.data(Qt.UserRole)
+                try:
+                    total += os.path.getsize(key)
+                except OSError:
+                    pass
         if count:
             self.count_label.setText(
                 f"共 {count} 个文件，合计 {pmxcrypt.format_size(total)}"
@@ -607,6 +735,33 @@ class MainWindow(QMainWindow):
                 )
                 return
 
+        risky_options: list[str] = []
+        if self.force_check.isChecked():
+            risky_options.append("覆盖已存在的输出文件")
+        if self.remove_check.isChecked():
+            risky_options.append("成功后删除源文件")
+        if risky_options:
+            detail = "\n".join(f"• {option}" for option in risky_options)
+            extra = (
+                "\n\n解密时覆盖文件可能替换同目录中的现有文件，"
+                "请只对可信的 .pmx 文件启用此选项。"
+                if (
+                    self._current_mode == "decrypt"
+                    and self.force_check.isChecked()
+                )
+                else ""
+            )
+            reply = QMessageBox.question(
+                self,
+                "确认危险操作",
+                f"本次将处理 {len(files)} 个文件，并启用：\n\n"
+                f"{detail}{extra}\n\n这些操作可能不可撤销，是否继续？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+
         self.log.clear()
         self.progress.setValue(0)
         action = "加密" if self._current_mode == "encrypt" else "解密"
@@ -630,6 +785,7 @@ class MainWindow(QMainWindow):
         )
         self.worker.progressChanged.connect(self._on_progress)
         self.worker.logMessage.connect(self._append_log)
+        self.worker.statusMessage.connect(self._on_status)
         self.worker.done.connect(self._on_done)
         self.worker.finished.connect(self._on_worker_finished)
         self.worker.finished.connect(self.worker.deleteLater)
@@ -677,6 +833,9 @@ class MainWindow(QMainWindow):
             f"正在{action} {index}/{count}：{shown_name}（{pct}%）"
         )
 
+    def _on_status(self, text: str) -> None:
+        self.status_label.setText(text)
+
     def _on_done(self, ok: int, failed: int, cancelled: bool,
                  last_out: str) -> None:
         self._set_running(False)
@@ -715,6 +874,12 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------------- 窗口
     def closeEvent(self, event) -> None:
+        if self.scan_worker is not None and self.scan_worker.isRunning():
+            self.scan_worker.requestInterruption()
+            if not self.scan_worker.wait(5000):
+                QMessageBox.warning(self, "提示", "文件扫描尚未停止，请稍后再试。")
+                event.ignore()
+                return
         if self.worker is not None and self.worker.isRunning():
             if self._running:
                 reply = QMessageBox.question(
@@ -732,6 +897,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "提示", "后台任务尚未停止，请稍后再试。")
                 event.ignore()
                 return
+        self._settings.setValue("geometry", self.saveGeometry())
         event.accept()
 
 
