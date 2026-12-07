@@ -1,6 +1,6 @@
-# Sealward —— 文件加密程序
+# Sealward —— AI编写的文件加密程序
 
-一个用 Python 编写的文件加密工具：`scrypt` 派生密钥 + AES-256-GCM 分块认证加密，适合加密文档、照片、压缩包等任意文件。提供 PyQt5 图形界面和命令行两种用法。
+DeepSeek + Codex用 Python 编写的文件加密工具：`scrypt` 派生密钥 + AES-256-GCM 分块认证加密，适合加密文档、照片、压缩包等任意文件。提供 PyQt5 图形界面和命令行两种用法。
 
 > 兼容性说明：为继续读取已有加密文件，Sealward 保留 `.pmx` 后缀、版本 1 文件头中的 `PMXCRYPT` 魔数以及旧 `PMXCRYPT_*` 环境变量。新配置应使用 `SEALWARD_*`。
 
@@ -237,3 +237,5 @@ python -m pip_audit -r requirements.txt --progress-spinner off
 | `130` | 用户按 Ctrl+C 取消 |
 
 另请留意：`info` 输出的「密文总大小」不包含文件头；「文件总大小」才是整个 `.pmx` 文件的大小。
+
+要注意这个项目我是没有写过一行代码的，全由deepseek发挥
