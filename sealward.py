@@ -23,12 +23,14 @@ from __future__ import annotations
 import argparse
 import getpass
 import hashlib
+import json
 import os
 import secrets
 import shutil
 import stat
 import struct
 import sys
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -45,7 +47,7 @@ try:  # 进度条是可选的
 except ImportError:  # pragma: no cover
     tqdm = None
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 ProgressCallback = Callable[[int, int], None]
 StatusCallback = Callable[[str], None]
@@ -57,6 +59,11 @@ StatusCallback = Callable[[str], None]
 MAGIC = b"PMXCRYPT"
 VERSION = 1
 SUFFIX = ".pmx"
+FLAG_BUNDLE = 0x01
+BUNDLE_MAGIC = b"SWB1"
+BUNDLE_HEADER_STRUCT = struct.Struct(">4sI")
+MAX_BUNDLE_MANIFEST = 8 * (1 << 20)
+MAX_BUNDLE_FILES = 10_000
 
 CHUNK_SIZE = 1 << 20          # 1 MiB
 SALT_SIZE = 16
@@ -140,7 +147,7 @@ def _read_header(fp: BinaryIO) -> HeaderInfo:
         raise SealwardError("不是有效的 .pmx 加密文件（文件头不匹配）")
     if version != VERSION:
         raise SealwardError(f"不支持的文件格式版本：{version}")
-    if flags != 0:
+    if flags & ~FLAG_BUNDLE:
         raise SealwardError(f"不支持的文件格式标志：{flags}")
     if not _valid_params(chunk_size, n, r, p):
         raise SealwardError("文件头参数异常，文件可能已损坏")
@@ -170,7 +177,8 @@ def _read_header(fp: BinaryIO) -> HeaderInfo:
     )
 
 
-def _build_header(name: str, salt: bytes, prefix: bytes) -> bytes:
+def _build_header(name: str, salt: bytes, prefix: bytes,
+                  flags: int = 0) -> bytes:
     try:
         name_bytes = name.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -180,7 +188,7 @@ def _build_header(name: str, salt: bytes, prefix: bytes) -> bytes:
     return HEADER_STRUCT.pack(
         MAGIC,
         VERSION,
-        0,
+        flags,
         CHUNK_SIZE,
         SCRYPT_N,
         SCRYPT_R,
@@ -616,6 +624,215 @@ def _remove_source_after_processing(
 # ---------------------------------------------------------------------------
 # 加密 / 解密
 # ---------------------------------------------------------------------------
+def _write_encrypted_payload(
+    dst: Path,
+    password: bytes,
+    name: str,
+    payload: Iterator[bytes],
+    total: int,
+    *,
+    force: bool,
+    flags: int = 0,
+    desc: str,
+    on_progress: ProgressCallback | None,
+    on_status: StatusCallback | None,
+    cancel: threading.Event | None,
+) -> Path:
+    """把任意流式内容写成一个 Sealward 加密文件。"""
+    salt = secrets.token_bytes(SALT_SIZE)
+    prefix = secrets.token_bytes(NONCE_PREFIX_SIZE)
+    header = _build_header(name, salt, prefix, flags)
+    header_digest = hashlib.sha256(header).digest()
+
+    if on_status is not None:
+        on_status("正在派生密钥…")
+    key = _derive_key(password, salt)
+    if cancel is not None and cancel.is_set():
+        raise SealwardError("操作已取消")
+    aesgcm = AESGCM(key)
+
+    if on_status is not None:
+        on_status("正在处理数据…")
+    index = 0
+    processed = 0
+    iterator = iter(payload)
+    pending = bytearray()
+
+    def next_chunk() -> bytes | None:
+        while len(pending) < CHUNK_SIZE:
+            try:
+                chunk = next(iterator)
+            except StopIteration:
+                break
+            if chunk:
+                pending.extend(chunk)
+        if not pending:
+            return None
+        size = min(len(pending), CHUNK_SIZE)
+        result = bytes(pending[:size])
+        del pending[:size]
+        return result
+
+    with _atomic_writer(dst, overwrite=force) as fout:
+        fout.write(header)
+        with _progress_for(total, desc, on_progress) as bar:
+            current = next_chunk()
+            while current is not None:
+                if cancel is not None and cancel.is_set():
+                    raise SealwardError("操作已取消")
+                following = next_chunk()
+                final = following is None
+                ciphertext = aesgcm.encrypt(
+                    _nonce(prefix, index),
+                    current,
+                    _aad(index, final, header_digest),
+                )
+                fout.write(ciphertext)
+                bar.update(len(current))
+                processed += len(current)
+                index += 1
+                current = following
+
+            if index == 0:  # 空内容也要写一个结束分块，便于校验
+                fout.write(
+                    aesgcm.encrypt(
+                        _nonce(prefix, 0), b"", _aad(0, True, header_digest)
+                    )
+                )
+            if processed != total:
+                raise SealwardError("打包内容长度发生变化，已取消输出")
+    return dst
+
+
+def _bundle_label(files: list[Path]) -> str:
+    first = files[0].stem or files[0].name
+    suffix = f"_等{len(files)}个文件" if len(files) > 1 else ""
+    return _truncate_utf8_name(first, 150 - len(suffix.encode("utf-8"))) + suffix
+
+
+def _bundle_dst(files: list[Path], out: Path | None, label: str) -> Path:
+    default = label + SUFFIX
+    if out is None:
+        return files[0].parent / default
+    if out.exists() and out.is_dir():
+        return out / default
+    return out
+
+
+def encrypt_bundle(
+    files: list[Path],
+    out: Path | None,
+    password: bytes,
+    *,
+    force: bool = False,
+    remove: bool = False,
+    on_progress: ProgressCallback | None = None,
+    on_status: StatusCallback | None = None,
+    cancel: threading.Event | None = None,
+) -> Path:
+    """把至少两个普通文件加密打包成单个 .pmx 文件。
+
+    包内只保存每个文件的 basename 和内容，不接受目录。解密时如果出现重名，
+    会为后续文件生成带序号的安全文件名。
+    """
+    if len(files) < 2:
+        raise SealwardError("打包加密至少需要选择两个文件")
+    if len(files) > MAX_BUNDLE_FILES:
+        raise SealwardError(f"一次最多打包 {MAX_BUNDLE_FILES} 个文件")
+
+    password_length = len(password.decode("utf-8", errors="replace"))
+    if password_length < MIN_PASSWORD_LENGTH:
+        raise SealwardError(f"加密密码至少需要 {MIN_PASSWORD_LENGTH} 个字符")
+    if cancel is not None and cancel.is_set():
+        raise SealwardError("操作已取消")
+
+    entries: list[tuple[Path, os.stat_result, int]] = []
+    for src in files:
+        try:
+            info = src.stat()
+        except OSError as exc:
+            raise SealwardError(f"无法读取文件：{src}：{exc}") from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise SealwardError(f"只能打包普通文件，不能选择文件夹：{src}")
+        entries.append((src, info, info.st_size))
+
+    try:
+        label = _bundle_label(files)
+    except UnicodeError as exc:
+        raise SealwardError("文件名不是有效的 UTF-8，无法打包") from exc
+    dst = _bundle_dst(files, out, label)
+    for src, _, _ in entries:
+        _check_output(dst, src, force)
+
+    manifest = {
+        "version": 1,
+        "files": [
+            {"name": src.name, "size": size}
+            for src, _, size in entries
+        ],
+    }
+    try:
+        manifest_bytes = json.dumps(
+            manifest, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+    except UnicodeError as exc:
+        raise SealwardError("文件名不是有效的 UTF-8，无法打包") from exc
+    if len(manifest_bytes) > MAX_BUNDLE_MANIFEST:
+        raise SealwardError("文件名信息过长，无法创建打包文件")
+
+    preamble = (
+        BUNDLE_HEADER_STRUCT.pack(BUNDLE_MAGIC, len(manifest_bytes))
+        + manifest_bytes
+    )
+    total = len(preamble) + sum(size for _, _, size in entries)
+    after_stats: list[tuple[Path, os.stat_result, os.stat_result]] = []
+
+    def payload() -> Iterator[bytes]:
+        yield preamble
+        for src, before, expected_size in entries:
+            try:
+                with open(src, "rb") as fin:
+                    opened = os.fstat(fin.fileno())
+                    _assert_source_unchanged(src, before, opened, "打包")
+                    remaining = expected_size
+                    while remaining:
+                        chunk = fin.read(min(CHUNK_SIZE, remaining))
+                        if not chunk:
+                            raise SealwardError(
+                                "打包期间源文件变短，为安全起见已停止处理"
+                            )
+                        remaining -= len(chunk)
+                        yield chunk
+                    if fin.read(1):
+                        raise SealwardError(
+                            "打包期间源文件变大，为安全起见已停止处理"
+                        )
+                    after = os.fstat(fin.fileno())
+                    _assert_source_unchanged(src, before, after, "打包")
+                    after_stats.append((src, before, after))
+            except OSError as exc:
+                raise SealwardError(f"读取文件失败：{src}：{exc}") from exc
+
+    _write_encrypted_payload(
+        dst,
+        password,
+        label,
+        payload(),
+        total,
+        force=force,
+        flags=FLAG_BUNDLE,
+        desc=f"打包加密 {display_text(label)}",
+        on_progress=on_progress,
+        on_status=on_status,
+        cancel=cancel,
+    )
+
+    if remove:
+        for src, before, after in after_stats:
+            _remove_source_after_processing(src, before, after, "打包")
+    return dst
+
+
 def encrypt_file(src: Path, out: Path | None, password: bytes, *,
                  force: bool = False, remove: bool = False,
                  on_progress: ProgressCallback | None = None,
@@ -707,6 +924,8 @@ def decrypt_file(src: Path, out: Path | None, password: bytes, *,
     with open(src, "rb") as fin:
         source_before = os.fstat(fin.fileno())
         header = _read_header(fin)
+        if header.flags & FLAG_BUNDLE:
+            raise SealwardError("这是多文件打包文件，请使用 decrypt_bundle 解包")
 
         name = _safe_name(header.name, src)
         dst = _decrypt_dst(src, out, name)
@@ -783,6 +1002,318 @@ def decrypt_file(src: Path, out: Path | None, password: bytes, *,
     return dst
 
 
+class _BundleExtractor:
+    """流式解析解密后的打包内容，并把每个条目写入暂存目录。"""
+
+    def __init__(self, staging: Path, encrypted_source: Path):
+        self.staging = staging
+        self.encrypted_source = encrypted_source
+        self.buffer = bytearray()
+        self.manifest_length: int | None = None
+        self.entries: list[tuple[str, int, Path]] = []
+        self.entry_index = 0
+        self.current_fp: BinaryIO | None = None
+        self.current_remaining = 0
+        self._prepare_current()
+
+    def _prepare_current(self) -> None:
+        if self.entry_index >= len(self.entries):
+            self.current_remaining = 0
+            return
+        name, size, staged = self.entries[self.entry_index]
+        flags = (
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(staged, flags, 0o600)
+        self.current_fp = os.fdopen(fd, "wb")
+        self.current_remaining = size
+
+    def _finish_current(self) -> None:
+        if self.current_fp is not None:
+            self.current_fp.flush()
+            os.fsync(self.current_fp.fileno())
+            self.current_fp.close()
+            self.current_fp = None
+        self.entry_index += 1
+        self._prepare_current()
+
+    def _parse_manifest(self, raw: bytes) -> None:
+        try:
+            document = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise SealwardError("打包文件清单损坏或不是有效的 UTF-8") from exc
+        if not isinstance(document, dict) or document.get("version") != 1:
+            raise SealwardError("不支持的打包文件格式版本")
+        raw_entries = document.get("files")
+        if not isinstance(raw_entries, list) or not raw_entries:
+            raise SealwardError("打包文件清单为空")
+        if len(raw_entries) > MAX_BUNDLE_FILES:
+            raise SealwardError(f"打包文件最多包含 {MAX_BUNDLE_FILES} 个文件")
+
+        used_names: set[str] = set()
+        for position, item in enumerate(raw_entries, 1):
+            if not isinstance(item, dict):
+                raise SealwardError("打包文件清单中的条目格式错误")
+            name = item.get("name")
+            size = item.get("size")
+            if (
+                not isinstance(name, str)
+                or type(size) is not int
+                or size < 0
+            ):
+                raise SealwardError("打包文件清单中的文件名或大小无效")
+
+            safe = _safe_name(name, self.encrypted_source)
+            candidate = safe
+            duplicate = 2
+            while os.path.normcase(candidate) in used_names:
+                suffix = Path(candidate).suffix
+                stem = candidate[: -len(suffix)] if suffix else candidate
+                candidate = _truncate_utf8_name(
+                    f"{stem} ({duplicate}){suffix}",
+                    MAX_RESTORED_NAME_BYTES,
+                )
+                duplicate += 1
+            used_names.add(os.path.normcase(candidate))
+
+            staged = self.staging / f"{position:05d}.part"
+            self.entries.append((candidate, size, staged))
+
+    def feed(self, data: bytes) -> None:
+        self.buffer.extend(data)
+
+        if self.manifest_length is None:
+            if len(self.buffer) < BUNDLE_HEADER_STRUCT.size:
+                return
+            magic, manifest_length = BUNDLE_HEADER_STRUCT.unpack(
+                bytes(self.buffer[:BUNDLE_HEADER_STRUCT.size])
+            )
+            del self.buffer[:BUNDLE_HEADER_STRUCT.size]
+            if magic != BUNDLE_MAGIC:
+                raise SealwardError("打包内容标识无效")
+            if manifest_length > MAX_BUNDLE_MANIFEST:
+                raise SealwardError("打包文件清单过大")
+            self.manifest_length = manifest_length
+
+        if not self.entries and self.current_fp is None:
+            if len(self.buffer) < self.manifest_length:
+                return
+            manifest = bytes(self.buffer[:self.manifest_length])
+            del self.buffer[:self.manifest_length]
+            self._parse_manifest(manifest)
+            self._prepare_current()
+
+        while self.buffer:
+            if self.entry_index >= len(self.entries):
+                raise SealwardError("打包文件末尾存在额外数据")
+            if self.current_remaining == 0:
+                self._finish_current()
+                continue
+            take = min(len(self.buffer), self.current_remaining)
+            if self.current_fp is None:
+                raise SealwardError("打包内容解析状态异常")
+            self.current_fp.write(self.buffer[:take])
+            del self.buffer[:take]
+            self.current_remaining -= take
+            if self.current_remaining == 0:
+                self._finish_current()
+
+    def finish(self) -> list[tuple[Path, str]]:
+        if self.manifest_length is None:
+            raise SealwardError("打包文件缺少清单，文件可能已截断")
+        if not self.entries:
+            raise SealwardError("打包文件清单不完整")
+        while self.current_fp is not None and self.current_remaining == 0:
+            self._finish_current()
+        if self.current_fp is not None:
+            self.current_fp.close()
+            self.current_fp = None
+        if self.entry_index != len(self.entries) or self.current_remaining:
+            raise SealwardError("打包文件内容不完整，可能被截断")
+        if self.buffer:
+            raise SealwardError("打包文件末尾存在额外数据")
+        return [(staged, name) for name, _, staged in self.entries]
+
+    def close(self) -> None:
+        if self.current_fp is not None:
+            try:
+                self.current_fp.close()
+            finally:
+                self.current_fp = None
+
+
+def decrypt_bundle(
+    src: Path,
+    out: Path | None,
+    password: bytes,
+    *,
+    force: bool = False,
+    remove: bool = False,
+    on_progress: ProgressCallback | None = None,
+    on_status: StatusCallback | None = None,
+    cancel: threading.Event | None = None,
+) -> list[Path]:
+    """解密并展开一个多文件打包 .pmx。"""
+    if not src.is_file():
+        raise SealwardError(f"不是有效的文件：{src}")
+    if cancel is not None and cancel.is_set():
+        raise SealwardError("操作已取消")
+
+    output_dir = src.parent if out is None else out
+    if output_dir.exists() and not output_dir.is_dir():
+        raise SealwardError(f"解包输出路径必须是目录：{output_dir}")
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(
+            prefix=".sealward-bundle-", dir=output_dir
+        ))
+    except OSError as exc:
+        raise SealwardError(f"无法创建解包暂存目录：{exc}") from exc
+
+    source_before: os.stat_result | None = None
+    source_after: os.stat_result | None = None
+    destinations: list[Path] = []
+    extractor: _BundleExtractor | None = None
+    try:
+        with open(src, "rb") as fin:
+            source_before = os.fstat(fin.fileno())
+            header = _read_header(fin)
+            if not header.flags & FLAG_BUNDLE:
+                raise SealwardError("这不是多文件打包文件")
+
+            if on_status is not None:
+                on_status("正在派生密钥…")
+            key = _derive_key(
+                password, header.salt, header.n, header.r, header.p
+            )
+            if cancel is not None and cancel.is_set():
+                raise SealwardError("操作已取消")
+            aesgcm = AESGCM(key)
+            header_digest = hashlib.sha256(header.raw).digest()
+
+            if on_status is not None:
+                on_status("正在解包并校验数据…")
+            total = max(0, src.stat().st_size - len(header.raw))
+            index = 0
+            got_final = False
+            extractor = _BundleExtractor(staging, src)
+
+            with _progress_for(
+                total, f"解包 {display_text(src.name)}", on_progress
+            ) as bar:
+                while True:
+                    if cancel is not None and cancel.is_set():
+                        raise SealwardError("操作已取消")
+                    buf = fin.read(header.chunk_size + TAG_SIZE)
+                    if not buf:
+                        break
+                    if len(buf) < TAG_SIZE:
+                        raise SealwardError("加密文件不完整或已损坏")
+
+                    plaintext = None
+                    is_final = False
+                    for candidate in (False, True):
+                        try:
+                            plaintext = aesgcm.decrypt(
+                                _nonce(header.nonce_prefix, index),
+                                buf,
+                                _aad(index, candidate, header_digest),
+                            )
+                        except InvalidTag:
+                            continue
+                        is_final = candidate
+                        break
+
+                    if plaintext is None:
+                        raise SealwardError("密码错误，或文件已损坏/被篡改")
+
+                    extractor.feed(plaintext)
+                    bar.update(len(buf))
+                    index += 1
+                    if is_final:
+                        if fin.read(1):
+                            raise SealwardError(
+                                "最终分块之后仍有数据，文件可能被拼接"
+                            )
+                        got_final = True
+                        break
+
+            if index == 0:
+                raise SealwardError("加密文件中没有任何数据，文件可能已损坏")
+            if not got_final:
+                raise SealwardError("加密文件不完整（缺少结束分块），可能被截断")
+
+            staged_files = extractor.finish()
+            source_after = os.fstat(fin.fileno())
+            if remove:
+                _assert_source_unchanged(
+                    src, source_before, source_after, "解包"
+                )
+            for staged, name in staged_files:
+                dst = output_dir / name
+                _check_output(dst, src, force)
+                destinations.append(dst)
+
+            for (staged, _), dst in zip(staged_files, destinations):
+                _install_temp(staged, dst, overwrite=force)
+
+        if remove and source_before is not None and source_after is not None:
+            _remove_source_after_processing(
+                src, source_before, source_after, "解包"
+            )
+        return destinations
+    finally:
+        if extractor is not None:
+            extractor.close()
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def decrypt_path(
+    src: Path,
+    out: Path | None,
+    password: bytes,
+    *,
+    force: bool = False,
+    remove: bool = False,
+    on_progress: ProgressCallback | None = None,
+    on_status: StatusCallback | None = None,
+    cancel: threading.Event | None = None,
+) -> list[Path]:
+    """自动识别普通加密文件和多文件打包文件。"""
+    with open(src, "rb") as fp:
+        header = _read_header(fp)
+    if header.flags & FLAG_BUNDLE:
+        return decrypt_bundle(
+            src,
+            out,
+            password,
+            force=force,
+            remove=remove,
+            on_progress=on_progress,
+            on_status=on_status,
+            cancel=cancel,
+        )
+    return [
+        decrypt_file(
+            src,
+            out,
+            password,
+            force=force,
+            remove=remove,
+            on_progress=on_progress,
+            on_status=on_status,
+            cancel=cancel,
+        )
+    ]
+
+
+def is_bundle_file(src: Path) -> bool:
+    """返回加密文件是否为多文件打包文件。"""
+    with open(src, "rb") as fp:
+        return bool(_read_header(fp).flags & FLAG_BUNDLE)
+
+
 # ---------------------------------------------------------------------------
 # 命令行辅助
 # ---------------------------------------------------------------------------
@@ -857,6 +1388,13 @@ def _requested_output_is_directory(args: argparse.Namespace) -> bool:
     if not output:
         return False
     out = Path(output).expanduser()
+    if getattr(args, "command", None) in ("decrypt", "d"):
+        if any(
+            Path(raw).expanduser().is_file()
+            and is_bundle_file(Path(raw).expanduser())
+            for raw in args.files
+        ):
+            return True
     if getattr(args, "recursive", False) or len(args.files) > 1:
         return True
     if any(Path(raw).expanduser().is_dir() for raw in args.files):
@@ -935,21 +1473,30 @@ def build_output_plan(
     plan: list[tuple[Path, Path | None]] = []
     destinations: dict[str, Path] = {}
     for src in files:
+        source_is_bundle = mode == "decrypt" and is_bundle_file(src)
         if use_directory:
-            rel = _relative_source_path(src, roots)
-            dst = _planned_destination(src, rel, out, mode)
+            if source_is_bundle:
+                dst = out
+            else:
+                rel = _relative_source_path(src, roots)
+                dst = _planned_destination(src, rel, out, mode)
         else:
+            if source_is_bundle:
+                raise SealwardError(
+                    f"解包多文件打包文件时，-o 必须是输出目录：{out}"
+                )
             dst = out
 
-        destination_key = os.path.normcase(os.path.abspath(dst))
-        previous = destinations.get(destination_key)
-        if previous is not None:
-            raise SealwardError(
-                "多个源文件会写入同一输出路径，请调整输入或输出目录："
-                f"{display_text(previous)} 与 {display_text(src)}"
-            )
-        destinations[destination_key] = src
-        _check_output(dst, src, getattr(args, "force", False))
+        if not source_is_bundle:
+            destination_key = os.path.normcase(os.path.abspath(dst))
+            previous = destinations.get(destination_key)
+            if previous is not None:
+                raise SealwardError(
+                    "多个源文件会写入同一输出路径，请调整输入或输出目录："
+                    f"{display_text(previous)} 与 {display_text(src)}"
+                )
+            destinations[destination_key] = src
+            _check_output(dst, src, getattr(args, "force", False))
         plan.append((src, dst))
     return plan
 
@@ -1031,7 +1578,7 @@ def _run_file_plan(
     plan: list[tuple[Path, Path | None]],
     password: bytes,
     *,
-    operation: Callable[..., Path],
+    operation: Callable[..., Path | list[Path]],
     action: str,
     force: bool,
     remove: bool,
@@ -1058,7 +1605,9 @@ def _run_file_plan(
             print(f"{prefix}失败：{message}", file=sys.stderr)
             continue
         succeeded += 1
-        print(f"{prefix}完成 -> {display_text(result)}", file=sys.stderr)
+        results = result if isinstance(result, list) else [result]
+        for output in results:
+            print(f"{prefix}完成 -> {display_text(output)}", file=sys.stderr)
 
     if failures:
         print(
@@ -1080,6 +1629,24 @@ def _output_exclusion(args: argparse.Namespace) -> list[Path] | None:
 
 
 def cmd_encrypt(args: argparse.Namespace) -> int:
+    if getattr(args, "bundle", False):
+        if args.recursive:
+            raise SealwardError("打包加密不能使用 -r/--recursive")
+        if any(Path(raw).expanduser().is_dir() for raw in args.files):
+            raise SealwardError("打包加密只能选择文件，不能选择文件夹")
+        files = collect_files(args.files, "encrypt", False)
+        output = Path(args.output).expanduser() if args.output else None
+        password = read_password(args, confirm=True)
+        result = encrypt_bundle(
+            files,
+            output,
+            password,
+            force=args.force,
+            remove=args.remove,
+        )
+        print(f"已打包加密 {len(files)} 个文件 -> {display_text(result)}")
+        return 0
+
     files = collect_files(
         args.files,
         "encrypt",
@@ -1110,7 +1677,7 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
     return _run_file_plan(
         plan,
         password,
-        operation=decrypt_file,
+        operation=decrypt_path,
         action="解密",
         force=args.force,
         remove=args.remove,
@@ -1130,6 +1697,10 @@ def cmd_info(args: argparse.Namespace) -> int:
     print(f"文件：        {display_text(path)}")
     print(f"格式版本：    {header.version}")
     print(f"原始文件名：  {display_text(header.name)}")
+    print(
+        "文件类型：    "
+        + ("多文件打包" if header.flags & FLAG_BUNDLE else "单文件")
+    )
     print("加密算法：    AES-256-GCM（分块认证加密）")
     print(f"分块大小：    {format_size(header.chunk_size)}")
     print(f"密钥派生：    scrypt (n={header.n}, r={header.r}, p={header.p})")
@@ -1190,6 +1761,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     enc = sub.add_parser("encrypt", aliases=["e"], help="加密文件")
     add_common(enc)
+    enc.add_argument(
+        "--bundle",
+        action="store_true",
+        help="把多个普通文件打包加密成一个 .pmx 文件",
+    )
     dec = sub.add_parser("decrypt", aliases=["d"], help="解密文件")
     add_common(dec)
     inf = sub.add_parser("info", aliases=["i"], help="查看加密文件信息")

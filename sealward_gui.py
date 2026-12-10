@@ -58,6 +58,7 @@ class CryptWorker(QThread):
 
     def __init__(self, mode: str, files: list[Path], password: bytes,
                  out_dir: Path | None, force: bool, remove: bool,
+                 bundle: bool = False,
                  parent: QWidget | None = None):
         super().__init__(parent)
         self.mode = mode
@@ -66,6 +67,7 @@ class CryptWorker(QThread):
         self.out_dir = out_dir
         self.force = force
         self.remove = remove
+        self.bundle = bundle
         self._cancel = threading.Event()
 
     def cancel(self) -> None:
@@ -77,6 +79,62 @@ class CryptWorker(QThread):
         cancelled = False
         last_out = ""
         count = len(self.files)
+        if self.bundle:
+            self.logMessage.emit(
+                f"[1/1] 打包加密：{count} 个文件", "info"
+            )
+
+            def on_bundle_progress(done: int, total: int) -> None:
+                pct = int(done * 100 / total) if total else 100
+                now = time.monotonic()
+                if (pct != last_bundle["pct"]
+                        or now - last_bundle["time"] >= 0.2
+                        or done >= total):
+                    last_bundle["pct"] = pct
+                    last_bundle["time"] = now
+                    self.progressChanged.emit(
+                        1, 1, f"{count} 个文件", done, total
+                    )
+
+            last_bundle = {"pct": -1, "time": 0.0}
+            started = time.monotonic()
+            try:
+                dst = sealward.encrypt_bundle(
+                    self.files,
+                    self.out_dir,
+                    self.password,
+                    force=self.force,
+                    remove=self.remove,
+                    on_progress=on_bundle_progress,
+                    on_status=self.statusMessage.emit,
+                    cancel=self._cancel,
+                )
+            except sealward.SealwardError as exc:
+                if self._cancel.is_set():
+                    self.logMessage.emit("已取消打包。", "muted")
+                    cancelled = True
+                else:
+                    failed = count
+                    self.logMessage.emit(f"打包失败 —— {exc}", "err")
+            except OSError as exc:
+                failed = count
+                self.logMessage.emit(f"打包失败 —— 文件操作错误：{exc}", "err")
+            except Exception as exc:
+                failed = count
+                self.logMessage.emit(f"打包失败 —— 未预期的错误：{exc}", "err")
+            else:
+                ok = count
+                last_out = str(dst.parent)
+                elapsed = time.monotonic() - started
+                self.logMessage.emit(
+                    f"完成：{dst}（{count} 个文件，{elapsed:.2f}s）", "ok"
+                )
+                self.progressChanged.emit(1, 1, dst.name, 1, 1)
+
+            self.password = b""
+            self.done.emit(ok, failed, cancelled, last_out)
+            return
+
         action = "加密" if self.mode == "encrypt" else "解密"
 
         for index, src in enumerate(self.files, 1):
@@ -105,7 +163,7 @@ class CryptWorker(QThread):
 
             try:
                 if self.mode == "encrypt":
-                    dst = sealward.encrypt_file(
+                    results = [sealward.encrypt_file(
                         src,
                         self.out_dir,
                         self.password,
@@ -114,9 +172,9 @@ class CryptWorker(QThread):
                         on_progress=on_progress,
                         on_status=self.statusMessage.emit,
                         cancel=self._cancel,
-                    )
+                    )]
                 else:
-                    dst = sealward.decrypt_file(
+                    results = sealward.decrypt_path(
                         src,
                         self.out_dir,
                         self.password,
@@ -141,12 +199,20 @@ class CryptWorker(QThread):
                 self.logMessage.emit(f"失败：{src.name} —— 未预期的错误：{exc}", "err")
             else:
                 ok += 1
-                last_out = str(dst.parent)
+                last_out = str(results[-1].parent)
                 elapsed = time.monotonic() - started
-                self.logMessage.emit(
-                    f"完成：{dst}（{sealward.format_size(size)}，{elapsed:.2f}s）",
-                    "ok",
-                )
+                if len(results) == 1:
+                    self.logMessage.emit(
+                        f"完成：{results[0]}（{sealward.format_size(size)}，"
+                        f"{elapsed:.2f}s）",
+                        "ok",
+                    )
+                else:
+                    self.logMessage.emit(
+                        f"完成：已解包 {len(results)} 个文件到 {last_out}"
+                        f"（{elapsed:.2f}s）",
+                        "ok",
+                    )
                 self.progressChanged.emit(index, count, src.name, 1, 1)
 
         # 工作线程结束前尽快释放内存中的密码引用。
@@ -185,27 +251,16 @@ class ScanWorker(QThread):
             if self.isInterruptionRequested():
                 return
             path = Path(raw).expanduser()
-            if path.is_dir():
-                def onerror(error: OSError) -> None:
-                    warnings.append(f"无法读取目录：{error}")
-
-                for root, dirs, names in os.walk(path, onerror=onerror):
-                    if self.isInterruptionRequested():
-                        return
-                    dirs.sort()
-                    for name in sorted(names):
-                        item = Path(root) / name
-                        if self.mode == "encrypt" and item.name.endswith(
-                            sealward.SUFFIX
-                        ):
-                            continue
-                        if (
-                            self.mode == "decrypt"
-                            and not item.name.endswith(sealward.SUFFIX)
-                        ):
-                            continue
-                        add_file(item)
-            elif path.is_file():
+            if path.is_file():
+                if self.mode == "encrypt" and path.name.endswith(
+                    sealward.SUFFIX
+                ):
+                    continue
+                if (
+                    self.mode == "decrypt"
+                    and not path.name.endswith(sealward.SUFFIX)
+                ):
+                    continue
                 add_file(path)
             else:
                 missing += 1
@@ -269,6 +324,8 @@ class MainWindow(QMainWindow):
         self._scanning = False
         self._shortcuts: list[QShortcut] = []
         self._current_mode = "encrypt"
+        self._bundle_prompted = False
+        self._bundling = False
         self._settings = QSettings("Sealward", "gui")
 
         self.setWindowTitle("Sealward 文件加密工具")
@@ -355,17 +412,14 @@ class MainWindow(QMainWindow):
         buttons.setHorizontalSpacing(8)
         buttons.setVerticalSpacing(8)
         self.add_files_btn = QPushButton("添加文件…")
-        self.add_folder_btn = QPushButton("添加文件夹…")
         self.remove_btn = QPushButton("移除选中")
         self.clear_btn = QPushButton("清空列表")
         buttons.addWidget(self.add_files_btn, 0, 0)
-        buttons.addWidget(self.add_folder_btn, 0, 1)
-        buttons.addWidget(self.remove_btn, 1, 0)
-        buttons.addWidget(self.clear_btn, 1, 1)
+        buttons.addWidget(self.remove_btn, 0, 1)
+        buttons.addWidget(self.clear_btn, 1, 0, 1, 2)
         buttons.setRowStretch(2, 1)
         for button in (
             self.add_files_btn,
-            self.add_folder_btn,
             self.remove_btn,
             self.clear_btn,
         ):
@@ -411,10 +465,13 @@ class MainWindow(QMainWindow):
 
         options = QHBoxLayout()
         options.setSpacing(18)
+        self.bundle_check = QCheckBox("将选中的多个文件打包成一个 .pmx")
+        self.bundle_check.setVisible(False)
         self.force_check = QCheckBox("覆盖已存在的输出文件")
         self.remove_check = QCheckBox("成功后删除源文件")
         self.remove_check.setObjectName("dangerCheck")
         self.remove_check.setToolTip("警告：直接删除源文件，无法撤销")
+        options.addWidget(self.bundle_check)
         options.addWidget(self.force_check)
         options.addWidget(self.remove_check)
         options.addStretch(1)
@@ -460,7 +517,6 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.radio_encrypt.toggled.connect(self._update_mode_ui)
         self.add_files_btn.clicked.connect(self.choose_files)
-        self.add_folder_btn.clicked.connect(self.choose_folder)
         self.remove_btn.clicked.connect(self.remove_selected)
         self.clear_btn.clicked.connect(self.clear_list)
         self.out_btn.clicked.connect(self.choose_output_dir)
@@ -472,10 +528,6 @@ class MainWindow(QMainWindow):
         self._shortcuts = [
             QShortcut(
                 QKeySequence("Ctrl+O"), self, activated=self.choose_files
-            ),
-            QShortcut(
-                QKeySequence("Ctrl+Shift+O"), self,
-                activated=self.choose_folder,
             ),
             QShortcut(
                 QKeySequence("Ctrl+Return"), self,
@@ -509,8 +561,13 @@ class MainWindow(QMainWindow):
             if encrypt
             else "仅解密 .pmx 文件，输出名取自加密文件头"
         )
+        if not encrypt and hasattr(self, "bundle_check"):
+            self.bundle_check.setChecked(False)
+            self._bundle_prompted = False
         if mode_changed and hasattr(self, "file_list"):
             self._filter_file_list_for_mode()
+        if hasattr(self, "bundle_check"):
+            self._update_bundle_option()
 
     def _filter_file_list_for_mode(self) -> None:
         removed = 0
@@ -545,13 +602,6 @@ class MainWindow(QMainWindow):
             self.add_paths(files)
             self._settings.setValue("lastDir", str(Path(files[0]).parent))
 
-    def choose_folder(self) -> None:
-        title = "选择要加密的文件夹" if self._current_mode == "encrypt" else "选择要解密的文件夹"
-        folder = QFileDialog.getExistingDirectory(self, title, self._last_dir())
-        if folder:
-            self.add_paths([folder])
-            self._settings.setValue("lastDir", folder)
-
     def choose_output_dir(self) -> None:
         start = self.out_edit.text().strip() or self._last_dir()
         folder = QFileDialog.getExistingDirectory(self, "选择输出目录", start)
@@ -567,8 +617,25 @@ class MainWindow(QMainWindow):
     def add_paths(self, paths: list[str]) -> None:
         if self._running or self._scanning or not paths:
             return
+        files: list[str] = []
+        rejected_folders = 0
+        for raw in paths:
+            try:
+                is_folder = Path(raw).expanduser().is_dir()
+            except OSError:
+                is_folder = False
+            if is_folder:
+                rejected_folders += 1
+            else:
+                files.append(raw)
+        if rejected_folders:
+            self._append_log(
+                "不能选择文件夹，请直接选择文件夹中的文件。", "err"
+            )
+        if not files:
+            return
         self._set_scanning(True)
-        self.scan_worker = ScanWorker(self._current_mode, paths, self)
+        self.scan_worker = ScanWorker(self._current_mode, files, self)
         self.scan_worker.resultReady.connect(self._on_scan_result)
         self.scan_worker.finished.connect(self._on_scan_finished)
         self.scan_worker.finished.connect(self.scan_worker.deleteLater)
@@ -615,9 +682,11 @@ class MainWindow(QMainWindow):
             self._append_log(f"警告：{warning}", "err")
         if not entries and not missing and not warnings:
             if mode == "decrypt":
-                self._append_log("目录中没有找到 .pmx 文件。", "muted")
+                self._append_log("没有找到可解密的 .pmx 文件。", "muted")
             else:
                 self._append_log("没有找到可加密的文件。", "muted")
+        if added:
+            self._maybe_prompt_bundle()
 
     def _on_scan_finished(self) -> None:
         self._set_scanning(False)
@@ -632,9 +701,9 @@ class MainWindow(QMainWindow):
             self.radio_decrypt,
             self.file_list,
             self.add_files_btn,
-            self.add_folder_btn,
             self.remove_btn,
             self.clear_btn,
+            self.bundle_check,
             self.start_btn,
         ):
             widget.setEnabled(not scanning)
@@ -680,9 +749,53 @@ class MainWindow(QMainWindow):
                 f"共 {count} 个文件，合计 {sealward.format_size(total)}"
             )
         else:
-            self.count_label.setText("共 0 个文件（支持拖拽文件或文件夹到上方）")
+            self.count_label.setText("共 0 个文件（支持拖拽文件到上方）")
         self.remove_btn.setEnabled(bool(count) and not self._running)
         self.clear_btn.setEnabled(bool(count) and not self._running)
+        if count < 2:
+            self._bundle_prompted = False
+        self._update_bundle_option()
+
+    def _update_bundle_option(self) -> None:
+        count = self.file_list.count()
+        show = self._current_mode == "encrypt" and count >= 2
+        self.bundle_check.setVisible(show)
+        self.bundle_check.setEnabled(
+            show and not self._running and not self._scanning
+        )
+        if not show:
+            self.bundle_check.setChecked(False)
+            return
+        self.bundle_check.setText(
+            f"将选中的 {count} 个文件打包成一个 .pmx"
+        )
+
+    def _maybe_prompt_bundle(self) -> None:
+        count = self.file_list.count()
+        if (
+            self._current_mode != "encrypt"
+            or count < 2
+            or self._bundle_prompted
+        ):
+            return
+        self._bundle_prompted = True
+        reply = QMessageBox.question(
+            self,
+            "多文件打包",
+            f"已选择 {count} 个文件。\n\n"
+            "是否将它们打包加密成一个 .pmx 文件？\n"
+            "选择“否”会分别加密每个文件。",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        bundle = reply == QMessageBox.Yes
+        self.bundle_check.setChecked(bundle)
+        if bundle:
+            self._append_log(
+                f"已选择将 {count} 个文件打包加密为一个文件。", "info"
+            )
+        else:
+            self._append_log("已选择分别加密这些文件。", "muted")
 
     # --------------------------------------------------------------- 执行
     def start_processing(self) -> None:
@@ -764,10 +877,23 @@ class MainWindow(QMainWindow):
 
         self.log.clear()
         self.progress.setValue(0)
-        action = "加密" if self._current_mode == "encrypt" else "解密"
+        bundle = (
+            self._current_mode == "encrypt"
+            and len(files) >= 2
+            and self.bundle_check.isChecked()
+        )
+        self._bundling = bundle
+        action = (
+            "打包加密"
+            if bundle
+            else ("加密" if self._current_mode == "encrypt" else "解密")
+        )
+        if bundle:
+            log_text = f"开始打包加密 {len(files)} 个文件"
+        else:
+            log_text = f"开始{action} {len(files)} 个文件"
         self._append_log(
-            f"开始{action} {len(files)} 个文件"
-            + (f"，输出到 {out_dir}" if out_dir else "。"),
+            log_text + (f"，输出到 {out_dir}" if out_dir else "。"),
             "info",
         )
         self.status_label.setStyleSheet("")
@@ -781,6 +907,7 @@ class MainWindow(QMainWindow):
             out_dir,
             self.force_check.isChecked(),
             self.remove_check.isChecked(),
+            bundle,
             self,
         )
         self.worker.progressChanged.connect(self._on_progress)
@@ -808,7 +935,6 @@ class MainWindow(QMainWindow):
             self.radio_decrypt,
             self.file_list,
             self.add_files_btn,
-            self.add_folder_btn,
             self.out_edit,
             self.out_btn,
             self.pw_edit,
@@ -816,18 +942,24 @@ class MainWindow(QMainWindow):
             self.show_pw_check,
             self.force_check,
             self.remove_check,
+            self.bundle_check,
         ):
             widget.setEnabled(not running)
         self.start_btn.setEnabled(not running)
         self.cancel_btn.setEnabled(running)
         self.remove_btn.setEnabled(bool(self.file_list.count()) and not running)
         self.clear_btn.setEnabled(bool(self.file_list.count()) and not running)
+        self._update_bundle_option()
 
     def _on_progress(self, index: int, count: int, name: str,
                      done: int, total: int) -> None:
         pct = int(done * 100 / total) if total else 100
         self.progress.setValue(pct * 10)
-        action = "加密" if self._current_mode == "encrypt" else "解密"
+        action = (
+            "打包加密"
+            if self._bundling
+            else ("加密" if self._current_mode == "encrypt" else "解密")
+        )
         shown_name = sealward.display_text(name)
         self.status_label.setText(
             f"正在{action} {index}/{count}：{shown_name}（{pct}%）"
@@ -838,6 +970,7 @@ class MainWindow(QMainWindow):
 
     def _on_done(self, ok: int, failed: int, cancelled: bool,
                  last_out: str) -> None:
+        was_bundling = self._bundling
         self._set_running(False)
 
         if cancelled:
@@ -856,7 +989,11 @@ class MainWindow(QMainWindow):
             self.status_label.setText(f"完成：成功 {ok} 个")
             self.status_label.setStyleSheet("color:#15803d;font-weight:600;")
             self.progress.setValue(1000)
-            self._append_log(f"全部完成，共 {ok} 个文件。", "ok")
+            if was_bundling:
+                self._append_log("全部完成，已生成一个打包加密文件。", "ok")
+            else:
+                self._append_log(f"全部完成，共 {ok} 个文件。", "ok")
+        self._bundling = False
 
     def _on_worker_finished(self) -> None:
         if self.sender() is self.worker:

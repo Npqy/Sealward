@@ -206,7 +206,7 @@ class SealwardTests(unittest.TestCase):
             source, self.dir / "flags.pmx", PASSWORD
         )
         data = bytearray(encrypted.read_bytes())
-        data[9] = 1  # flags 是固定头部中 version 后的一个字节
+        data[9] = 2  # flags 是固定头部中 version 后的一个字节
         encrypted.write_bytes(data)
 
         with self.assertRaisesRegex(sealward.SealwardError, "格式标志"):
@@ -517,6 +517,150 @@ class SealwardTests(unittest.TestCase):
         self.assertTrue(calls)
         self.assertEqual(calls[-1], (len(data), len(data)))
         self.assertEqual(calls[0], (0, len(data)))
+
+    def test_bundle_round_trip_restores_multiple_files(self) -> None:
+        first_dir = self.dir / "first"
+        second_dir = self.dir / "second"
+        first_dir.mkdir()
+        second_dir.mkdir()
+        first = first_dir / "同名.txt"
+        second = second_dir / "同名.txt"
+        empty = first_dir / "empty.bin"
+        first.write_bytes(b"first")
+        second.write_bytes(os.urandom(sealward.CHUNK_SIZE + 17))
+        empty.write_bytes(b"")
+
+        packaged = sealward.encrypt_bundle(
+            [first, second, empty],
+            self.dir / "bundle.pmx",
+            PASSWORD,
+        )
+        self.assertEqual(packaged.name, "bundle.pmx")
+        self.assertTrue(sealward.is_bundle_file(packaged))
+
+        output = self.dir / "unpacked"
+        restored = sealward.decrypt_path(packaged, output, PASSWORD)
+        self.assertEqual(
+            [path.name for path in restored],
+            ["同名.txt", "同名 (2).txt", "empty.bin"],
+        )
+        self.assertEqual(restored[0].read_bytes(), b"first")
+        self.assertEqual(
+            restored[1].read_bytes(), second.read_bytes()
+        )
+        self.assertEqual(restored[2].read_bytes(), b"")
+
+    def test_bundle_rejects_directories(self) -> None:
+        source = self._write("source.txt", b"data")
+        folder = self.dir / "folder"
+        folder.mkdir()
+
+        with self.assertRaisesRegex(sealward.SealwardError, "不能选择文件夹"):
+            sealward.encrypt_bundle(
+                [source, folder],
+                self.dir / "bundle.pmx",
+                PASSWORD,
+            )
+        self.assertFalse((self.dir / "bundle.pmx").exists())
+
+    def test_bundle_wrong_password_leaves_no_restored_files(self) -> None:
+        first = self._write("one.txt", b"one")
+        second = self._write("two.txt", b"two")
+        packaged = sealward.encrypt_bundle(
+            [first, second],
+            self.dir / "bundle.pmx",
+            PASSWORD,
+        )
+        output = self.dir / "unpacked"
+
+        with self.assertRaises(sealward.SealwardError):
+            sealward.decrypt_path(packaged, output, WRONG_PASSWORD)
+
+        self.assertEqual(
+            list(output.glob("*")) if output.exists() else [],
+            [],
+        )
+        self.assertEqual(list(output.glob(".sealward-bundle-*")), [])
+
+    def test_bundle_tampering_leaves_no_restored_files(self) -> None:
+        first = self._write("one.txt", b"one")
+        second = self._write("two.txt", b"two")
+        packaged = sealward.encrypt_bundle(
+            [first, second],
+            self.dir / "bundle.pmx",
+            PASSWORD,
+        )
+        damaged = bytearray(packaged.read_bytes())
+        damaged[-1] ^= 1
+        packaged.write_bytes(damaged)
+        output = self.dir / "unpacked"
+
+        with self.assertRaises(sealward.SealwardError):
+            sealward.decrypt_path(packaged, output, PASSWORD)
+
+        self.assertFalse((output / "one.txt").exists())
+        self.assertFalse((output / "two.txt").exists())
+        self.assertEqual(list(output.glob(".sealward-bundle-*")), [])
+
+    def test_bundle_remove_sources_after_successful_pack_and_unpack(self) -> None:
+        first = self._write("one.txt", b"one")
+        second = self._write("two.txt", b"two")
+        packaged = sealward.encrypt_bundle(
+            [first, second],
+            self.dir / "bundle.pmx",
+            PASSWORD,
+            remove=True,
+        )
+        self.assertFalse(first.exists())
+        self.assertFalse(second.exists())
+
+        output = self.dir / "unpacked"
+        restored = sealward.decrypt_path(
+            packaged,
+            output,
+            PASSWORD,
+            remove=True,
+        )
+        self.assertFalse(packaged.exists())
+        self.assertEqual([path.name for path in restored], ["one.txt", "two.txt"])
+        self.assertEqual([path.read_bytes() for path in restored], [b"one", b"two"])
+
+    def test_cli_bundle_encrypt_and_automatic_unpack(self) -> None:
+        first = self._write("first.txt", b"first")
+        second = self._write("second.txt", b"second")
+        packaged = self.dir / "cli-bundle.pmx"
+
+        self.assertEqual(
+            self._main([
+                "encrypt",
+                "--bundle",
+                str(first),
+                str(second),
+                "-o",
+                str(packaged),
+            ]),
+            0,
+        )
+        captured = io.StringIO()
+        with contextlib.redirect_stdout(captured):
+            self.assertEqual(
+                sealward.cmd_info(argparse.Namespace(file=str(packaged))),
+                0,
+            )
+        self.assertIn("多文件打包", captured.getvalue())
+
+        output = self.dir / "cli-unpacked"
+        self.assertEqual(
+            self._main([
+                "decrypt",
+                str(packaged),
+                "-o",
+                str(output),
+            ]),
+            0,
+        )
+        self.assertEqual((output / "first.txt").read_bytes(), b"first")
+        self.assertEqual((output / "second.txt").read_bytes(), b"second")
 
     def test_decrypt_progress_reaches_ciphertext_total(self) -> None:
         source = self._write("decrypt-progress.txt", b"one small file")

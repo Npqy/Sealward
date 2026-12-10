@@ -8,11 +8,12 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PyQt5.QtWidgets import QApplication
+    from PyQt5.QtWidgets import QApplication, QMessageBox
 
     from sealward_gui import MainWindow
 except ImportError:
@@ -61,10 +62,46 @@ class GuiSmokeTests(unittest.TestCase):
     def test_offscreen_window_builds(self) -> None:
         self.assertTrue(self.window.start_btn.isEnabled())
         self.assertEqual(self.window.file_list.count(), 0)
+        self.assertFalse(hasattr(self.window, "add_folder_btn"))
         self.assertEqual(
             self.window.file_list.item(0),
             None,
         )
+
+    def test_folder_selection_is_rejected(self) -> None:
+        folder = self.dir / "folder"
+        folder.mkdir()
+        (folder / "inside.txt").write_bytes(b"data")
+
+        self.window.add_paths([str(folder)])
+        self.app.processEvents()
+
+        self.assertEqual(self.window.file_list.count(), 0)
+        self.assertIn("不能选择文件夹", self.window.log.toPlainText())
+
+    def test_multiple_encryption_files_prompt_for_bundle(self) -> None:
+        first = self.dir / "first.txt"
+        second = self.dir / "second.txt"
+        first.write_bytes(b"first")
+        second.write_bytes(b"second")
+        entries = [
+            (str(first), first.stat().st_size),
+            (str(second), second.stat().st_size),
+        ]
+
+        with mock.patch(
+            "sealward_gui.QMessageBox.question",
+            return_value=QMessageBox.Yes,
+        ) as question:
+            self.window._on_scan_result(entries, 0, [])
+
+        question.assert_called_once()
+        self.assertTrue(self.window.bundle_check.isChecked())
+        self.assertFalse(self.window.bundle_check.isHidden())
+        self.assertIn("打包加密", self.window.log.toPlainText())
+
+        self.window.radio_decrypt.setChecked(True)
+        self.assertTrue(self.window.bundle_check.isHidden())
 
 
 if __name__ == "__main__":
